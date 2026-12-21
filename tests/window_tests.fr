@@ -1,0 +1,138 @@
+use window::{
+    ElementState, Event, GamepadAxis, GamepadButton, GamepadEvent, GamepadId, GamepadState,
+    ImeEvent, KeyCode, Modifiers, MouseButton, Window, WindowAttributes, WindowError,
+    connected_gamepads,
+};
+
+#[test]
+fn attributes_builder_and_validation() {
+    let attrs = WindowAttributes::default()
+        .with_title("Demo")
+        .with_inner_size(640, 480)
+        .with_resizable(false)
+        .with_decorated(true)
+        .with_visible(false);
+    assert_eq!(attrs.title, "Demo");
+    assert_eq!(attrs.width, 640);
+    assert_eq!(attrs.height, 480);
+    assert!(!attrs.resizable);
+    assert!(!attrs.visible);
+
+    let err = Window::new(WindowAttributes::default().with_inner_size(0, 100));
+    assert!(matches!(err, Err(WindowError::InvalidParameter(_))));
+}
+
+#[test]
+fn event_and_input_types() {
+    let ev = Event::KeyboardInput {
+        key: KeyCode::Escape,
+        state: ElementState::Pressed,
+        modifiers: Modifiers {
+            shift: true,
+            ctrl: false,
+            alt: false,
+            meta: false,
+        },
+    };
+    assert_eq!(
+        ev,
+        Event::KeyboardInput {
+            key: KeyCode::Escape,
+            state: ElementState::Pressed,
+            modifiers: Modifiers {
+                shift: true,
+                ctrl: false,
+                alt: false,
+                meta: false,
+            },
+        }
+    );
+    assert_ne!(MouseButton::Left, MouseButton::Right);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_off_main_thread_returns_clean_error() {
+    // fero test executes tests on worker threads; AppKit window creation must
+    // safely return WindowError::Platform rather than throwing an NSException.
+    let res = Window::new(
+        WindowAttributes::default()
+            .with_title("Off Main Thread")
+            .with_inner_size(320, 240)
+            .with_visible(false),
+    );
+    assert!(matches!(res, Err(WindowError::Platform(_))));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_window_lifecycle_under_display() {
+    if std::env::var("DISPLAY").is_err() && std::env::var("WAYLAND_DISPLAY").is_err() {
+        if std::env::var("FERO_WINDOW_REQUIRE_DISPLAY").is_ok() {
+            panic!(
+                "FERO_WINDOW_REQUIRE_DISPLAY is set, but neither DISPLAY nor WAYLAND_DISPLAY is set"
+            );
+        }
+        return;
+    }
+    let mut win = Window::new(
+        WindowAttributes::default()
+            .with_title("Fero CI Linux Window")
+            .with_inner_size(320, 240)
+            .with_visible(false),
+    )
+    .unwrap();
+    assert_eq!(win.inner_size(), (320, 240));
+    win.set_title("Fero CI Linux Window Renamed");
+    let _events = win.poll_events();
+    let _handle = win.raw_handle();
+}
+
+#[test]
+fn file_drop_ime_and_gamepad_types() {
+    let ev_drop = Event::DroppedFile("/tmp/model.gltf".to_string());
+    let ev_hover = Event::HoveredFile("/tmp/model.gltf".to_string());
+    let ev_cancel = Event::HoveredFileCancelled;
+    assert_ne!(ev_drop, ev_hover);
+    assert_ne!(ev_drop, ev_cancel);
+
+    let ev_ime = Event::Ime(ImeEvent::Preedit("ni".to_string(), Some((0, 2))));
+    let ev_commit = Event::Ime(ImeEvent::Commit("你".to_string()));
+    assert_ne!(ev_ime, ev_commit);
+
+    let gp = GamepadState {
+        id: GamepadId(0),
+        name: "Test Pad".to_string(),
+        left_stick: (0.25, -0.5),
+        right_stick: (0.0, 0.0),
+        left_trigger: 0.5,
+        right_trigger: 1.0,
+        buttons: 1,
+    };
+    assert_eq!(gp.id, GamepadId(0));
+    let gp_ev = Event::Gamepad(GamepadEvent::ButtonChanged {
+        id: GamepadId(0),
+        button: GamepadButton::South,
+        state: ElementState::Pressed,
+    });
+    let gp_ax = Event::Gamepad(GamepadEvent::AxisChanged {
+        id: GamepadId(0),
+        axis: GamepadAxis::LeftStickX,
+        value: 0.5,
+    });
+    assert_ne!(gp_ev, gp_ax);
+
+    // Polling connected gamepads must never panic even when no controller is plugged in.
+    let _pads = connected_gamepads();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_clipboard_roundtrip_preserves_contents() {
+    let original = window::clipboard_get_text().unwrap_or_default();
+    let probe = "fero-window-clipboard-test-你好";
+    window::clipboard_set_text(probe).unwrap();
+    let got = window::clipboard_get_text().unwrap();
+    let _ = window::clipboard_set_text(&original);
+    assert_eq!(got, probe);
+}

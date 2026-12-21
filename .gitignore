@@ -1,0 +1,5 @@
+/target
+/fero.lock
+*.exe
+*.pdb
+.DS_Store

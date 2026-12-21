@@ -1,0 +1,29 @@
+//! Error types for window creation and platform backend operations.
+
+use std::{error, fmt};
+
+/// Result alias for windowing operations.
+pub type WindowResult<T> = Result<T, WindowError>;
+
+/// Errors returned by window creation or platform operations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WindowError {
+    /// Failed to initialize the native windowing system or create a window.
+    Platform(String),
+    /// Invalid window configuration parameter (e.g. zero dimensions).
+    InvalidParameter(String),
+    /// Operation is unsupported on the current target platform.
+    Unsupported(String),
+}
+
+impl fmt::Display for WindowError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            WindowError::Platform(msg) => write!(f, "window platform error: {}", msg),
+            WindowError::InvalidParameter(msg) => write!(f, "invalid window parameter: {}", msg),
+            WindowError::Unsupported(msg) => write!(f, "unsupported window operation: {}", msg),
+        }
+    }
+}
+
+impl error::Error for WindowError {}

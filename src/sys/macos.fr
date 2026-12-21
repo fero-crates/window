@@ -1,0 +1,979 @@
+//! Native macOS AppKit (`NSWindow` + `CAMetalLayer`) backend.
+
+use std::{
+    ffi::{CStr, CString},
+    mem::transmute,
+    ptr,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use crate::{
+    WindowAttributes,
+    error::{WindowError, WindowResult},
+    event::{
+        ElementState, Event, GamepadId, GamepadState, ImeEvent, KeyCode, Modifiers, MouseButton,
+        RawWindowHandle,
+    },
+};
+
+extern "C" {
+    fn dlopen(filename: *const u8, flags: i32) -> *mut u8;
+}
+
+type ObjcId = *mut u8;
+type ObjcClass = *mut u8;
+type ObjcSel = *mut u8;
+
+#[link(name = "AppKit", kind = "framework")]
+extern "C" {
+    fn NSApplicationLoad() -> u8;
+}
+
+#[link(name = "QuartzCore", kind = "framework")]
+extern "C" {
+    fn CACurrentMediaTime() -> f64;
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGAssociateMouseAndMouseCursorPosition(connected: i32) -> i32;
+}
+
+#[link(name = "Foundation", kind = "framework")]
+extern "C" {}
+
+#[link(name = "objc")]
+extern "C" {
+    fn objc_getClass(name: *const u8) -> ObjcClass;
+    fn objc_allocateClassPair(
+        superclass: ObjcClass,
+        name: *const u8,
+        extra_bytes: usize,
+    ) -> ObjcClass;
+    fn objc_registerClassPair(cls: ObjcClass);
+    fn class_addMethod(cls: ObjcClass, name: ObjcSel, imp: *const u8, types: *const u8) -> u8;
+    fn sel_registerName(name: *const u8) -> ObjcSel;
+    fn objc_msgSend();
+}
+
+static CLOSE_REQUESTED: AtomicBool = AtomicBool::new(false);
+static DRAG_EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
+
+extern "C" fn delegate_window_should_close(_self: ObjcId, _cmd: ObjcSel, _sender: ObjcId) -> u8 {
+    CLOSE_REQUESTED.store(true, Ordering::SeqCst);
+    0 // Return NO so application controls close lifecycle via Event::CloseRequested
+}
+
+unsafe fn extract_dragged_paths(sender: ObjcId) -> Vec<String> {
+    let mut paths = Vec::new();
+    let pb = msg0_id(sender, sel(b"draggingPasteboard\0"));
+    if pb.is_null() {
+        return paths;
+    }
+    let prop_fn: extern "C" fn(ObjcId, ObjcSel, ObjcId) -> ObjcId =
+        transmute(objc_msgSend as *const u8);
+    let arr = prop_fn(
+        pb,
+        sel(b"propertyListForType:\0"),
+        ns_string("NSFilenamesPboardType"),
+    );
+    if arr.is_null() {
+        return paths;
+    }
+    let count = msg0_usize(arr, sel(b"count\0"));
+    let obj_at: extern "C" fn(ObjcId, ObjcSel, usize) -> ObjcId =
+        transmute(objc_msgSend as *const u8);
+    for i in 0..count {
+        let item = obj_at(arr, sel(b"objectAtIndex:\0"), i);
+        let p = from_ns_string(item);
+        if !p.is_empty() {
+            paths.push(p);
+        }
+    }
+    paths
+}
+
+extern "C" fn delegate_dragging_entered(_self: ObjcId, _cmd: ObjcSel, sender: ObjcId) -> usize {
+    unsafe {
+        let _pool = AutoreleasePool::new();
+        let paths = extract_dragged_paths(sender);
+        if let Ok(mut g) = DRAG_EVENTS.lock() {
+            for p in paths.into_iter() {
+                g.push(Event::HoveredFile(p));
+            }
+        }
+    }
+    1 // NSDragOperationCopy
+}
+
+extern "C" fn delegate_dragging_exited(_self: ObjcId, _cmd: ObjcSel, _sender: ObjcId) {
+    if let Ok(mut g) = DRAG_EVENTS.lock() {
+        g.push(Event::HoveredFileCancelled);
+    }
+}
+
+extern "C" fn delegate_perform_drag(_self: ObjcId, _cmd: ObjcSel, sender: ObjcId) -> u8 {
+    unsafe {
+        let _pool = AutoreleasePool::new();
+        let paths = extract_dragged_paths(sender);
+        if let Ok(mut g) = DRAG_EVENTS.lock() {
+            for p in paths.into_iter() {
+                g.push(Event::DroppedFile(p));
+            }
+        }
+    }
+    1
+}
+
+unsafe fn get_or_register_delegate_class() -> ObjcClass {
+    let existing = cls(b"FeroWindowDelegate\0");
+    if !existing.is_null() {
+        return existing;
+    }
+    let ns_object = cls(b"NSObject\0");
+    let del_cls = objc_allocateClassPair(ns_object, b"FeroWindowDelegate\0".as_ptr(), 0);
+    if !del_cls.is_null() {
+        let _ = class_addMethod(
+            del_cls,
+            sel(b"windowShouldClose:\0"),
+            delegate_window_should_close as *const u8,
+            b"B@:@\0".as_ptr(),
+        );
+        let _ = class_addMethod(
+            del_cls,
+            sel(b"draggingEntered:\0"),
+            delegate_dragging_entered as *const u8,
+            b"Q@:@\0".as_ptr(),
+        );
+        let _ = class_addMethod(
+            del_cls,
+            sel(b"draggingExited:\0"),
+            delegate_dragging_exited as *const u8,
+            b"v@:@\0".as_ptr(),
+        );
+        let _ = class_addMethod(
+            del_cls,
+            sel(b"performDragOperation:\0"),
+            delegate_perform_drag as *const u8,
+            b"B@:@\0".as_ptr(),
+        );
+        objc_registerClassPair(del_cls);
+    }
+    del_cls
+}
+
+pub(crate) fn clipboard_get_text() -> WindowResult<String> {
+    unsafe {
+        let _pool = AutoreleasePool::new();
+        let pb = msg0_id(cls(b"NSPasteboard\0"), sel(b"generalPasteboard\0"));
+        if pb.is_null() {
+            return Err(WindowError::Platform(
+                "NSPasteboard generalPasteboard returned null".to_string(),
+            ));
+        }
+        let get_str: extern "C" fn(ObjcId, ObjcSel, ObjcId) -> ObjcId =
+            transmute(objc_msgSend as *const u8);
+        let ns = get_str(
+            pb,
+            sel(b"stringForType:\0"),
+            ns_string("public.utf8-plain-text"),
+        );
+        Ok(from_ns_string(ns))
+    }
+}
+
+pub(crate) fn clipboard_set_text(text: &str) -> WindowResult<()> {
+    unsafe {
+        let _pool = AutoreleasePool::new();
+        let pb = msg0_id(cls(b"NSPasteboard\0"), sel(b"generalPasteboard\0"));
+        if pb.is_null() {
+            return Err(WindowError::Platform(
+                "NSPasteboard generalPasteboard returned null".to_string(),
+            ));
+        }
+        let _ = msg0_usize(pb, sel(b"clearContents\0"));
+        let set_str: extern "C" fn(ObjcId, ObjcSel, ObjcId, ObjcId) -> u8 =
+            transmute(objc_msgSend as *const u8);
+        let ok = set_str(
+            pb,
+            sel(b"setString:forType:\0"),
+            ns_string(text),
+            ns_string("public.utf8-plain-text"),
+        );
+        if ok == 0 {
+            return Err(WindowError::Platform(
+                "NSPasteboard setString:forType: failed".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn poll_gamepads() -> Vec<GamepadState> {
+    let mut out = Vec::new();
+    unsafe {
+        let _pool = AutoreleasePool::new();
+        let mut gc_cls = cls(b"GCController\0");
+        if gc_cls.is_null() {
+            let _ = dlopen(
+                b"/System/Library/Frameworks/GameController.framework/GameController\0".as_ptr(),
+                2,
+            );
+            gc_cls = cls(b"GCController\0");
+        }
+        if gc_cls.is_null() {
+            return out;
+        }
+        let list = msg0_id(gc_cls, sel(b"controllers\0"));
+        if list.is_null() {
+            return out;
+        }
+        let count = msg0_usize(list, sel(b"count\0"));
+        let obj_at: extern "C" fn(ObjcId, ObjcSel, usize) -> ObjcId =
+            transmute(objc_msgSend as *const u8);
+        let msg0_f32: extern "C" fn(ObjcId, ObjcSel) -> f32 = transmute(objc_msgSend as *const u8);
+        for i in 0..count {
+            let ctrl = obj_at(list, sel(b"objectAtIndex:\0"), i);
+            if ctrl.is_null() {
+                continue;
+            }
+            let name_ns = msg0_id(ctrl, sel(b"vendorName\0"));
+            let name = from_ns_string(name_ns);
+            let mut st = GamepadState {
+                id: GamepadId(i as u32),
+                name: if name.is_empty() {
+                    format!("GameController {}", i + 1)
+                } else {
+                    name
+                },
+                left_stick: (0.0, 0.0),
+                right_stick: (0.0, 0.0),
+                left_trigger: 0.0,
+                right_trigger: 0.0,
+                buttons: 0,
+            };
+            let ext = msg0_id(ctrl, sel(b"extendedGamepad\0"));
+            if !ext.is_null() {
+                let ls = msg0_id(ext, sel(b"leftThumbstick\0"));
+                if !ls.is_null() {
+                    let xa = msg0_id(ls, sel(b"xAxis\0"));
+                    let ya = msg0_id(ls, sel(b"yAxis\0"));
+                    st.left_stick = (
+                        if xa.is_null() {
+                            0.0
+                        } else {
+                            msg0_f32(xa, sel(b"value\0"))
+                        },
+                        if ya.is_null() {
+                            0.0
+                        } else {
+                            msg0_f32(ya, sel(b"value\0"))
+                        },
+                    );
+                }
+                let rs = msg0_id(ext, sel(b"rightThumbstick\0"));
+                if !rs.is_null() {
+                    let xa = msg0_id(rs, sel(b"xAxis\0"));
+                    let ya = msg0_id(rs, sel(b"yAxis\0"));
+                    st.right_stick = (
+                        if xa.is_null() {
+                            0.0
+                        } else {
+                            msg0_f32(xa, sel(b"value\0"))
+                        },
+                        if ya.is_null() {
+                            0.0
+                        } else {
+                            msg0_f32(ya, sel(b"value\0"))
+                        },
+                    );
+                }
+                let lt = msg0_id(ext, sel(b"leftTrigger\0"));
+                if !lt.is_null() {
+                    st.left_trigger = msg0_f32(lt, sel(b"value\0"));
+                }
+                let rt = msg0_id(ext, sel(b"rightTrigger\0"));
+                if !rt.is_null() {
+                    st.right_trigger = msg0_f32(rt, sel(b"value\0"));
+                }
+                let btn_sels: [&[u8]; 6] = [
+                    b"buttonA\0",
+                    b"buttonB\0",
+                    b"buttonX\0",
+                    b"buttonY\0",
+                    b"leftShoulder\0",
+                    b"rightShoulder\0",
+                ];
+                for (bi, sname) in btn_sels.iter().enumerate() {
+                    let b = msg0_id(ext, sel(sname));
+                    if !b.is_null() && msg0_bool(b, sel(b"isPressed\0")) {
+                        st.buttons |= 1u32 << (bi as u32);
+                    }
+                }
+            }
+            out.push(st);
+        }
+    }
+    out
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct CGPoint {
+    x: f64,
+    y: f64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct CGSize {
+    width: f64,
+    height: f64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct CGRect {
+    origin: CGPoint,
+    size: CGSize,
+}
+
+#[inline]
+unsafe fn cls(name: &[u8]) -> ObjcClass {
+    objc_getClass(name.as_ptr())
+}
+
+#[inline]
+unsafe fn sel(name: &[u8]) -> ObjcSel {
+    sel_registerName(name.as_ptr())
+}
+
+#[inline]
+unsafe fn msg0_id(obj: ObjcId, s: ObjcSel) -> ObjcId {
+    let f: extern "C" fn(ObjcId, ObjcSel) -> ObjcId = transmute(objc_msgSend as *const u8);
+    f(obj, s)
+}
+
+#[inline]
+unsafe fn msg0_void(obj: ObjcId, s: ObjcSel) {
+    let f: extern "C" fn(ObjcId, ObjcSel) = transmute(objc_msgSend as *const u8);
+    f(obj, s);
+}
+
+#[inline]
+unsafe fn msg0_bool(obj: ObjcId, s: ObjcSel) -> bool {
+    let f: extern "C" fn(ObjcId, ObjcSel) -> u8 = transmute(objc_msgSend as *const u8);
+    f(obj, s) != 0
+}
+
+#[inline]
+unsafe fn msg0_usize(obj: ObjcId, s: ObjcSel) -> usize {
+    let f: extern "C" fn(ObjcId, ObjcSel) -> usize = transmute(objc_msgSend as *const u8);
+    f(obj, s)
+}
+
+#[inline]
+unsafe fn msg0_u16(obj: ObjcId, s: ObjcSel) -> u16 {
+    let f: extern "C" fn(ObjcId, ObjcSel) -> u16 = transmute(objc_msgSend as *const u8);
+    f(obj, s)
+}
+
+#[inline]
+unsafe fn msg0_f64(obj: ObjcId, s: ObjcSel) -> f64 {
+    let f: extern "C" fn(ObjcId, ObjcSel) -> f64 = transmute(objc_msgSend as *const u8);
+    f(obj, s)
+}
+
+#[inline]
+unsafe fn msg0_cgpoint(obj: ObjcId, s: ObjcSel) -> CGPoint {
+    let f: extern "C" fn(ObjcId, ObjcSel) -> CGPoint = transmute(objc_msgSend as *const u8);
+    f(obj, s)
+}
+
+#[inline]
+unsafe fn msg0_cgrect(obj: ObjcId, s: ObjcSel) -> CGRect {
+    let f: extern "C" fn(ObjcId, ObjcSel) -> CGRect = transmute(objc_msgSend as *const u8);
+    f(obj, s)
+}
+
+#[inline]
+unsafe fn msg1_void_id(obj: ObjcId, s: ObjcSel, a: ObjcId) {
+    let f: extern "C" fn(ObjcId, ObjcSel, ObjcId) = transmute(objc_msgSend as *const u8);
+    f(obj, s, a);
+}
+
+#[inline]
+unsafe fn msg1_void_bool(obj: ObjcId, s: ObjcSel, a: bool) {
+    let f: extern "C" fn(ObjcId, ObjcSel, u8) = transmute(objc_msgSend as *const u8);
+    f(obj, s, if a { 1 } else { 0 });
+}
+
+#[inline]
+unsafe fn msg1_void_f64(obj: ObjcId, s: ObjcSel, a: f64) {
+    let f: extern "C" fn(ObjcId, ObjcSel, f64) = transmute(objc_msgSend as *const u8);
+    f(obj, s, a);
+}
+
+#[inline]
+unsafe fn msg1_bool_isize(obj: ObjcId, s: ObjcSel, a: isize) -> bool {
+    let f: extern "C" fn(ObjcId, ObjcSel, isize) -> u8 = transmute(objc_msgSend as *const u8);
+    f(obj, s, a) != 0
+}
+
+unsafe fn ns_string(s: &str) -> ObjcId {
+    let cstr = CString::new(s).unwrap_or_else(|_| CString::new("").unwrap());
+    let f: extern "C" fn(ObjcId, ObjcSel, *const u8) -> ObjcId =
+        transmute(objc_msgSend as *const u8);
+    f(
+        cls(b"NSString\0"),
+        sel(b"stringWithUTF8String:\0"),
+        cstr.as_ptr(),
+    )
+}
+
+unsafe fn from_ns_string(ns: ObjcId) -> String {
+    if ns.is_null() {
+        return String::new();
+    }
+    let f: extern "C" fn(ObjcId, ObjcSel) -> *const u8 = transmute(objc_msgSend as *const u8);
+    let cptr = f(ns, sel(b"UTF8String\0"));
+    if cptr.is_null() {
+        return String::new();
+    }
+    CStr::from_ptr(cptr).to_string_lossy().into_owned()
+}
+
+struct AutoreleasePool {
+    pool: ObjcId,
+}
+
+impl AutoreleasePool {
+    unsafe fn new() -> AutoreleasePool {
+        AutoreleasePool {
+            pool: msg0_id(cls(b"NSAutoreleasePool\0"), sel(b"new\0")),
+        }
+    }
+}
+
+impl Drop for AutoreleasePool {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.pool.is_null() {
+                msg0_void(self.pool, sel(b"drain\0"));
+            }
+        }
+    }
+}
+
+fn map_macos_keycode(code: u16) -> KeyCode {
+    match code {
+        0 => KeyCode::KeyA,
+        11 => KeyCode::KeyB,
+        8 => KeyCode::KeyC,
+        2 => KeyCode::KeyD,
+        14 => KeyCode::KeyE,
+        3 => KeyCode::KeyF,
+        5 => KeyCode::KeyG,
+        4 => KeyCode::KeyH,
+        34 => KeyCode::KeyI,
+        38 => KeyCode::KeyJ,
+        40 => KeyCode::KeyK,
+        37 => KeyCode::KeyL,
+        46 => KeyCode::KeyM,
+        45 => KeyCode::KeyN,
+        31 => KeyCode::KeyO,
+        35 => KeyCode::KeyP,
+        12 => KeyCode::KeyQ,
+        15 => KeyCode::KeyR,
+        1 => KeyCode::KeyS,
+        17 => KeyCode::KeyT,
+        32 => KeyCode::KeyU,
+        9 => KeyCode::KeyV,
+        13 => KeyCode::KeyW,
+        7 => KeyCode::KeyX,
+        16 => KeyCode::KeyY,
+        6 => KeyCode::KeyZ,
+        29 => KeyCode::Digit0,
+        18 => KeyCode::Digit1,
+        19 => KeyCode::Digit2,
+        20 => KeyCode::Digit3,
+        21 => KeyCode::Digit4,
+        23 => KeyCode::Digit5,
+        22 => KeyCode::Digit6,
+        26 => KeyCode::Digit7,
+        28 => KeyCode::Digit8,
+        25 => KeyCode::Digit9,
+        53 => KeyCode::Escape,
+        36 => KeyCode::Enter,
+        48 => KeyCode::Tab,
+        49 => KeyCode::Space,
+        51 => KeyCode::Backspace,
+        126 => KeyCode::ArrowUp,
+        125 => KeyCode::ArrowDown,
+        123 => KeyCode::ArrowLeft,
+        124 => KeyCode::ArrowRight,
+        other => KeyCode::Unknown(other as u32),
+    }
+}
+
+fn map_macos_modifiers(flags: usize) -> Modifiers {
+    Modifiers {
+        shift: (flags & (1 << 17)) != 0,
+        ctrl: (flags & (1 << 18)) != 0,
+        alt: (flags & (1 << 19)) != 0,
+        meta: (flags & (1 << 20)) != 0,
+    }
+}
+
+pub(crate) struct PlatformWindow {
+    app: ObjcId,
+    ns_window: ObjcId,
+    ns_view: ObjcId,
+    metal_layer: ObjcId,
+    delegate: ObjcId,
+    logical_width: u32,
+    logical_height: u32,
+    scale_factor: f64,
+    visible: bool,
+    focused: bool,
+    cursor_visible: bool,
+    cursor_grabbed: bool,
+    fullscreen: bool,
+    ime_allowed: bool,
+    pending_events: Vec<Event>,
+    closed: bool,
+    redraw_pending: bool,
+}
+
+impl PlatformWindow {
+    pub(crate) fn new(attrs: &WindowAttributes) -> WindowResult<PlatformWindow> {
+        if attrs.width == 0 || attrs.height == 0 {
+            return Err(WindowError::InvalidParameter(
+                "window width and height must be non-zero".to_string(),
+            ));
+        }
+
+        unsafe {
+            let _pool = AutoreleasePool::new();
+            let _ = NSApplicationLoad();
+            let _ = CACurrentMediaTime();
+            let is_main = msg0_bool(cls(b"NSThread\0"), sel(b"isMainThread\0"));
+            if !is_main {
+                return Err(WindowError::Platform(
+                    "macOS AppKit windows must be created on the main thread".to_string(),
+                ));
+            }
+            let app = msg0_id(cls(b"NSApplication\0"), sel(b"sharedApplication\0"));
+            if app.is_null() {
+                return Err(WindowError::Platform(
+                    "NSApplication sharedApplication returned null".to_string(),
+                ));
+            }
+
+            // Regular (0) for visible GUI windows, Prohibited (2) for hidden/headless windows.
+            let policy: isize = if attrs.visible { 0 } else { 2 };
+            let _ = msg1_bool_isize(app, sel(b"setActivationPolicy:\0"), policy);
+
+            let mut style: usize = 0;
+            if attrs.decorated {
+                style |= (1 << 0) | (1 << 1) | (1 << 2); // Titled | Closable | Miniaturizable
+            }
+            if attrs.resizable {
+                style |= 1 << 3; // Resizable
+            }
+
+            let rect = CGRect {
+                origin: CGPoint { x: 100.0, y: 100.0 },
+                size: CGSize {
+                    width: attrs.width as f64,
+                    height: attrs.height as f64,
+                },
+            };
+
+            let win_alloc = msg0_id(cls(b"NSWindow\0"), sel(b"alloc\0"));
+            if win_alloc.is_null() {
+                return Err(WindowError::Platform(
+                    "NSWindow alloc returned null".to_string(),
+                ));
+            }
+            let init_fn: extern "C" fn(ObjcId, ObjcSel, CGRect, usize, usize, u8) -> ObjcId =
+                transmute(objc_msgSend as *const u8);
+            let ns_window = init_fn(
+                win_alloc,
+                sel(b"initWithContentRect:styleMask:backing:defer:\0"),
+                rect,
+                style,
+                2, // NSBackingStoreBuffered
+                0,
+            );
+            if ns_window.is_null() {
+                return Err(WindowError::Platform(
+                    "NSWindow initWithContentRect returned null".to_string(),
+                ));
+            }
+
+            msg1_void_bool(ns_window, sel(b"setReleasedWhenClosed:\0"), false);
+            msg1_void_id(ns_window, sel(b"setTitle:\0"), ns_string(&attrs.title));
+            msg1_void_bool(ns_window, sel(b"setAcceptsMouseMovedEvents:\0"), true);
+
+            CLOSE_REQUESTED.store(false, Ordering::SeqCst);
+            let del_cls = get_or_register_delegate_class();
+            let delegate = if !del_cls.is_null() {
+                let d = msg0_id(del_cls, sel(b"new\0"));
+                if !d.is_null() {
+                    msg1_void_id(ns_window, sel(b"setDelegate:\0"), d);
+                }
+                d
+            } else {
+                ptr::null_mut()
+            };
+
+            // Register for native file drag-and-drop (NSFilenamesPboardType)
+            let arr_with_obj: extern "C" fn(ObjcId, ObjcSel, ObjcId) -> ObjcId =
+                transmute(objc_msgSend as *const u8);
+            let drag_types = arr_with_obj(
+                cls(b"NSArray\0"),
+                sel(b"arrayWithObject:\0"),
+                ns_string("NSFilenamesPboardType"),
+            );
+            if !drag_types.is_null() {
+                msg1_void_id(ns_window, sel(b"registerForDraggedTypes:\0"), drag_types);
+            }
+
+            let ns_view = msg0_id(ns_window, sel(b"contentView\0"));
+            if ns_view.is_null() {
+                msg0_void(ns_window, sel(b"release\0"));
+                return Err(WindowError::Platform(
+                    "NSWindow contentView returned null".to_string(),
+                ));
+            }
+
+            let scale = msg0_f64(ns_window, sel(b"backingScaleFactor\0"));
+            let scale_factor = if scale > 0.0 { scale } else { 1.0 };
+
+            // Attach a CAMetalLayer directly so gpu::Surface works out of the box.
+            msg1_void_bool(ns_view, sel(b"setWantsLayer:\0"), true);
+            let metal_layer = msg0_id(cls(b"CAMetalLayer\0"), sel(b"layer\0"));
+            if metal_layer.is_null() {
+                msg0_void(ns_window, sel(b"release\0"));
+                return Err(WindowError::Platform(
+                    "CAMetalLayer layer returned null".to_string(),
+                ));
+            }
+            let _ = msg0_id(metal_layer, sel(b"retain\0"));
+            msg1_void_f64(metal_layer, sel(b"setContentsScale:\0"), scale_factor);
+            msg1_void_id(ns_view, sel(b"setLayer:\0"), metal_layer);
+
+            if attrs.visible {
+                msg0_void(ns_window, sel(b"center\0"));
+                msg1_void_id(ns_window, sel(b"makeKeyAndOrderFront:\0"), ptr::null_mut());
+                msg1_void_bool(app, sel(b"activateIgnoringOtherApps:\0"), true);
+            }
+            msg0_void(app, sel(b"finishLaunching\0"));
+
+            Ok(PlatformWindow {
+                app,
+                ns_window,
+                ns_view,
+                metal_layer,
+                delegate,
+                logical_width: attrs.width,
+                logical_height: attrs.height,
+                scale_factor,
+                visible: attrs.visible,
+                focused: attrs.visible,
+                cursor_visible: true,
+                cursor_grabbed: false,
+                fullscreen: false,
+                ime_allowed: true,
+                pending_events: Vec::new(),
+                closed: false,
+                redraw_pending: true,
+            })
+        }
+    }
+
+    pub(crate) fn raw_handle(&self) -> RawWindowHandle {
+        RawWindowHandle::AppKit {
+            ns_window: self.ns_window,
+            ns_view: self.ns_view,
+            metal_layer: self.metal_layer,
+        }
+    }
+
+    pub(crate) fn set_title(&mut self, title: &str) {
+        unsafe {
+            let _pool = AutoreleasePool::new();
+            msg1_void_id(self.ns_window, sel(b"setTitle:\0"), ns_string(title));
+        }
+    }
+
+    pub(crate) fn logical_size(&self) -> (u32, u32) {
+        (self.logical_width, self.logical_height)
+    }
+
+    pub(crate) fn inner_size(&self) -> (u32, u32) {
+        let w = (self.logical_width as f64 * self.scale_factor + 0.5) as u32;
+        let h = (self.logical_height as f64 * self.scale_factor + 0.5) as u32;
+        (w.max(1), h.max(1))
+    }
+
+    pub(crate) fn scale_factor(&self) -> f64 {
+        self.scale_factor
+    }
+
+    pub(crate) fn request_redraw(&mut self) {
+        self.redraw_pending = true;
+    }
+
+    pub(crate) fn is_focused(&self) -> bool {
+        self.focused
+    }
+
+    pub(crate) fn set_cursor_visible(&mut self, visible: bool) {
+        if self.cursor_visible == visible {
+            return;
+        }
+        self.cursor_visible = visible;
+        unsafe {
+            let _pool = AutoreleasePool::new();
+            let cursor_cls = cls(b"NSCursor\0");
+            if visible {
+                msg0_void(cursor_cls, sel(b"unhide\0"));
+            } else {
+                msg0_void(cursor_cls, sel(b"hide\0"));
+            }
+        }
+    }
+
+    pub(crate) fn set_cursor_grab(&mut self, grabbed: bool) {
+        if self.cursor_grabbed == grabbed {
+            return;
+        }
+        self.cursor_grabbed = grabbed;
+        unsafe {
+            let _ = CGAssociateMouseAndMouseCursorPosition(if grabbed { 0 } else { 1 });
+        }
+    }
+
+    pub(crate) fn set_fullscreen(&mut self, fullscreen: bool) {
+        if self.fullscreen == fullscreen {
+            return;
+        }
+        self.fullscreen = fullscreen;
+        unsafe {
+            let _pool = AutoreleasePool::new();
+            msg1_void_id(self.ns_window, sel(b"toggleFullScreen:\0"), ptr::null_mut());
+        }
+    }
+
+    pub(crate) fn set_ime_allowed(&mut self, allowed: bool) {
+        if self.ime_allowed != allowed {
+            self.ime_allowed = allowed;
+            self.pending_events.push(Event::Ime(if allowed {
+                ImeEvent::Enabled
+            } else {
+                ImeEvent::Disabled
+            }));
+        }
+    }
+
+    pub(crate) fn set_ime_cursor_area(&mut self, _x: i32, _y: i32, _width: u32, _height: u32) {}
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    pub(crate) fn close(&mut self) {
+        if !self.closed {
+            self.closed = true;
+            unsafe {
+                let _pool = AutoreleasePool::new();
+                msg0_void(self.ns_window, sel(b"close\0"));
+            }
+        }
+    }
+
+    pub(crate) fn poll_events(&mut self) -> Vec<Event> {
+        let mut events = std::mem::take(&mut self.pending_events);
+        if let Ok(mut drag_q) = DRAG_EVENTS.lock() {
+            events.append(&mut *drag_q);
+        }
+        if self.closed {
+            return events;
+        }
+        unsafe {
+            let _pool = AutoreleasePool::new();
+            let mode = ns_string("kCFRunLoopDefaultMode");
+            let next_ev: extern "C" fn(ObjcId, ObjcSel, usize, ObjcId, ObjcId, u8) -> ObjcId =
+                transmute(objc_msgSend as *const u8);
+
+            loop {
+                let ev = next_ev(
+                    self.app,
+                    sel(b"nextEventMatchingMask:untilDate:inMode:dequeue:\0"),
+                    usize::MAX,
+                    ptr::null_mut(),
+                    mode,
+                    1,
+                );
+                if ev.is_null() {
+                    break;
+                }
+                self.translate_event(ev, &mut events);
+                msg1_void_id(self.app, sel(b"sendEvent:\0"), ev);
+            }
+
+            // Detect user clicking the close button via NSWindowDelegate or window visibility.
+            if CLOSE_REQUESTED.swap(false, Ordering::SeqCst)
+                || (self.visible && !msg0_bool(self.ns_window, sel(b"isVisible\0")))
+            {
+                self.closed = true;
+                events.push(Event::CloseRequested);
+                return events;
+            }
+
+            // Detect keyboard focus transitions.
+            let is_key = msg0_bool(self.ns_window, sel(b"isKeyWindow\0"));
+            if is_key != self.focused {
+                self.focused = is_key;
+                events.push(Event::Focused(is_key));
+            }
+
+            // Detect resize or HiDPI backing scale change.
+            let bounds = msg0_cgrect(self.ns_view, sel(b"bounds\0"));
+            let new_lw = (bounds.size.width + 0.5).max(1.0) as u32;
+            let new_lh = (bounds.size.height + 0.5).max(1.0) as u32;
+            let new_scale = msg0_f64(self.ns_window, sel(b"backingScaleFactor\0"));
+            let scale = if new_scale > 0.0 {
+                new_scale
+            } else {
+                self.scale_factor
+            };
+            if (scale - self.scale_factor).abs() > 1e-6 {
+                self.scale_factor = scale;
+                msg1_void_f64(self.metal_layer, sel(b"setContentsScale:\0"), scale);
+                events.push(Event::ScaleFactorChanged(scale));
+            }
+            if new_lw != self.logical_width || new_lh != self.logical_height {
+                self.logical_width = new_lw;
+                self.logical_height = new_lh;
+                let (pw, ph) = self.inner_size();
+                events.push(Event::Resized {
+                    width: pw,
+                    height: ph,
+                });
+            }
+            if self.redraw_pending {
+                self.redraw_pending = false;
+                events.push(Event::RedrawRequested);
+            }
+        }
+        events
+    }
+
+    unsafe fn translate_event(&self, ev: ObjcId, out: &mut Vec<Event>) {
+        let ty = msg0_usize(ev, sel(b"type\0"));
+        match ty {
+            1 => out.push(Event::MouseInput {
+                button: MouseButton::Left,
+                state: ElementState::Pressed,
+            }),
+            2 => out.push(Event::MouseInput {
+                button: MouseButton::Left,
+                state: ElementState::Released,
+            }),
+            3 => out.push(Event::MouseInput {
+                button: MouseButton::Right,
+                state: ElementState::Pressed,
+            }),
+            4 => out.push(Event::MouseInput {
+                button: MouseButton::Right,
+                state: ElementState::Released,
+            }),
+            25 => out.push(Event::MouseInput {
+                button: MouseButton::Middle,
+                state: ElementState::Pressed,
+            }),
+            26 => out.push(Event::MouseInput {
+                button: MouseButton::Middle,
+                state: ElementState::Released,
+            }),
+            5 | 6 | 7 | 27 => {
+                let pt = msg0_cgpoint(ev, sel(b"locationInWindow\0"));
+                let y = (self.logical_height as f64) - pt.y;
+                out.push(Event::CursorMoved { x: pt.x, y });
+                let dx = msg0_f64(ev, sel(b"deltaX\0"));
+                let dy = msg0_f64(ev, sel(b"deltaY\0"));
+                if dx != 0.0 || dy != 0.0 {
+                    out.push(Event::MouseMotion { dx, dy });
+                }
+            }
+            22 => {
+                let dx = msg0_f64(ev, sel(b"scrollingDeltaX\0"));
+                let dy = msg0_f64(ev, sel(b"scrollingDeltaY\0"));
+                out.push(Event::MouseWheel {
+                    delta_x: dx,
+                    delta_y: dy,
+                });
+            }
+            10 | 11 => {
+                let code = msg0_u16(ev, sel(b"keyCode\0"));
+                let flags = msg0_usize(ev, sel(b"modifierFlags\0"));
+                let state = if ty == 10 {
+                    ElementState::Pressed
+                } else {
+                    ElementState::Released
+                };
+                out.push(Event::KeyboardInput {
+                    key: map_macos_keycode(code),
+                    state,
+                    modifiers: map_macos_modifiers(flags),
+                });
+                if ty == 10 {
+                    let chars_ns = msg0_id(ev, sel(b"characters\0"));
+                    let text = from_ns_string(chars_ns);
+                    let mut printable = String::new();
+                    for ch in text.chars() {
+                        let cp = ch as u32;
+                        if cp >= 0x20 && !(cp >= 0xF700 && cp <= 0xF8FF) {
+                            out.push(Event::CharInput(ch));
+                            printable.push(ch);
+                        }
+                    }
+                    if self.ime_allowed && printable.chars().count() > 1 {
+                        out.push(Event::Ime(ImeEvent::Commit(printable)));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Drop for PlatformWindow {
+    fn drop(&mut self) {
+        unsafe {
+            if self.cursor_grabbed {
+                let _ = CGAssociateMouseAndMouseCursorPosition(1);
+            }
+            let _pool = AutoreleasePool::new();
+            if !self.closed && !self.ns_window.is_null() {
+                msg1_void_id(self.ns_window, sel(b"setDelegate:\0"), ptr::null_mut());
+                msg0_void(self.ns_window, sel(b"close\0"));
+            }
+            if !self.delegate.is_null() {
+                msg0_void(self.delegate, sel(b"release\0"));
+            }
+            if !self.metal_layer.is_null() {
+                msg0_void(self.metal_layer, sel(b"release\0"));
+            }
+            if !self.ns_window.is_null() {
+                msg0_void(self.ns_window, sel(b"release\0"));
+            }
+        }
+    }
+}

@@ -1,0 +1,734 @@
+//! Native Windows Win32 (`user32` / `kernel32`) backend with full keyboard & mouse event
+//! translation.
+
+use std::{mem::transmute, ptr};
+
+use crate::{
+    WindowAttributes,
+    error::{WindowError, WindowResult},
+    event::{
+        ElementState, Event, GamepadId, GamepadState, ImeEvent, KeyCode, Modifiers, MouseButton,
+        RawWindowHandle,
+    },
+};
+
+#[repr(C)]
+struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+struct Msg {
+    hwnd: *mut u8,
+    message: u32,
+    w_param: usize,
+    l_param: isize,
+    time: u32,
+    pt: Point,
+}
+
+#[repr(C)]
+struct WndClassExW {
+    cb_size: u32,
+    style: u32,
+    lpfn_wnd_proc: extern "C" fn(*mut u8, u32, usize, isize) -> isize,
+    cb_cls_extra: i32,
+    cb_wnd_extra: i32,
+    h_instance: *mut u8,
+    h_icon: *mut u8,
+    h_cursor: *mut u8,
+    hbr_background: *mut u8,
+    lpsz_menu_name: *const u16,
+    lpsz_class_name: *const u16,
+    h_icon_sm: *mut u8,
+}
+
+#[link(name = "kernel32")]
+extern "C" {
+    fn GetModuleHandleW(name: *const u16) -> *mut u8;
+    fn LoadLibraryA(name: *const u8) -> *mut u8;
+    fn GetProcAddress(module: *mut u8, name: *const u8) -> *mut u8;
+    fn GlobalAlloc(flags: u32, bytes: usize) -> *mut u8;
+    fn GlobalLock(hmem: *mut u8) -> *mut u8;
+    fn GlobalUnlock(hmem: *mut u8) -> i32;
+}
+
+#[link(name = "user32")]
+extern "C" {
+    fn RegisterClassExW(wc: *const WndClassExW) -> u16;
+    fn CreateWindowExW(
+        ex_style: u32,
+        class_name: *const u16,
+        window_name: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        parent: *mut u8,
+        menu: *mut u8,
+        instance: *mut u8,
+        param: *mut u8,
+    ) -> *mut u8;
+    fn ShowWindow(hwnd: *mut u8, cmd_show: i32) -> i32;
+    fn ShowCursor(show: i32) -> i32;
+    fn ClipCursor(rect: *const Rect) -> i32;
+    fn GetWindowRect(hwnd: *mut u8, rect: *mut Rect) -> i32;
+    fn DestroyWindow(hwnd: *mut u8) -> i32;
+    fn SetWindowTextW(hwnd: *mut u8, text: *const u16) -> i32;
+    fn GetClientRect(hwnd: *mut u8, rect: *mut Rect) -> i32;
+    fn PeekMessageW(msg: *mut Msg, hwnd: *mut u8, min: u32, max: u32, remove: u32) -> i32;
+    fn TranslateMessage(msg: *const Msg) -> i32;
+    fn DispatchMessageW(msg: *const Msg) -> isize;
+    fn DefWindowProcW(hwnd: *mut u8, msg: u32, wp: usize, lp: isize) -> isize;
+    fn OpenClipboard(hwnd: *mut u8) -> i32;
+    fn CloseClipboard() -> i32;
+    fn EmptyClipboard() -> i32;
+    fn GetClipboardData(format: u32) -> *mut u8;
+    fn SetClipboardData(format: u32, hmem: *mut u8) -> *mut u8;
+}
+
+#[repr(C)]
+struct XInputGamepad {
+    buttons: u16,
+    left_trigger: u8,
+    right_trigger: u8,
+    thumb_lx: i16,
+    thumb_ly: i16,
+    thumb_rx: i16,
+    thumb_ry: i16,
+}
+
+#[repr(C)]
+struct XInputState {
+    packet_number: u32,
+    gamepad: XInputGamepad,
+}
+
+#[repr(C)]
+struct CompositionForm {
+    style: u32,
+    pt_current_pos: Point,
+    rc_area: Rect,
+}
+
+fn from_utf16_ptr(p: *const u16) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    unsafe {
+        while *p.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(p, len);
+        String::from_utf16_lossy(slice)
+    }
+}
+
+pub(crate) fn clipboard_get_text() -> WindowResult<String> {
+    unsafe {
+        if OpenClipboard(ptr::null_mut()) == 0 {
+            return Err(WindowError::Platform(
+                "Win32 OpenClipboard failed".to_string(),
+            ));
+        }
+        // CF_UNICODETEXT = 13
+        let hdata = GetClipboardData(13);
+        let text = if !hdata.is_null() {
+            let locked = GlobalLock(hdata) as *const u16;
+            let s = from_utf16_ptr(locked);
+            let _ = GlobalUnlock(hdata);
+            s
+        } else {
+            String::new()
+        };
+        let _ = CloseClipboard();
+        Ok(text)
+    }
+}
+
+pub(crate) fn clipboard_set_text(text: &str) -> WindowResult<()> {
+    let w = to_utf16(text);
+    let byte_len = w.len() * 2;
+    unsafe {
+        if OpenClipboard(ptr::null_mut()) == 0 {
+            return Err(WindowError::Platform(
+                "Win32 OpenClipboard failed".to_string(),
+            ));
+        }
+        let _ = EmptyClipboard();
+        // GMEM_MOVEABLE = 0x0002
+        let hmem = GlobalAlloc(0x0002, byte_len);
+        if hmem.is_null() {
+            let _ = CloseClipboard();
+            return Err(WindowError::Platform(
+                "Win32 GlobalAlloc failed for clipboard".to_string(),
+            ));
+        }
+        let dst = GlobalLock(hmem) as *mut u16;
+        if !dst.is_null() {
+            ptr::copy_nonoverlapping(w.as_ptr(), dst, w.len());
+            let _ = GlobalUnlock(hmem);
+        }
+        let _ = SetClipboardData(13, hmem);
+        let _ = CloseClipboard();
+        Ok(())
+    }
+}
+
+pub(crate) fn poll_gamepads() -> Vec<GamepadState> {
+    let mut out = Vec::new();
+    unsafe {
+        let mut dll = LoadLibraryA(b"xinput1_4.dll\0".as_ptr());
+        if dll.is_null() {
+            dll = LoadLibraryA(b"xinput9_1_0.dll\0".as_ptr());
+        }
+        if dll.is_null() {
+            return out;
+        }
+        let sym = GetProcAddress(dll, b"XInputGetState\0".as_ptr());
+        if sym.is_null() {
+            return out;
+        }
+        let get_state: extern "C" fn(u32, *mut XInputState) -> u32 = transmute(sym);
+        for idx in 0..4u32 {
+            let mut st: XInputState = std::mem::zeroed();
+            if get_state(idx, &mut st as *mut XInputState) == 0 {
+                let g = &st.gamepad;
+                let norm = |v: i16| -> f32 {
+                    let f = if v < 0 {
+                        (v as f32) / 32768.0
+                    } else {
+                        (v as f32) / 32767.0
+                    };
+                    if f.abs() < 0.08 { 0.0 } else { f }
+                };
+                out.push(GamepadState {
+                    id: GamepadId(idx),
+                    name: format!("XInput Controller {}", idx + 1),
+                    left_stick: (norm(g.thumb_lx), norm(g.thumb_ly)),
+                    right_stick: (norm(g.thumb_rx), norm(g.thumb_ry)),
+                    left_trigger: (g.left_trigger as f32) / 255.0,
+                    right_trigger: (g.right_trigger as f32) / 255.0,
+                    buttons: g.buttons as u32,
+                });
+            }
+        }
+    }
+    out
+}
+
+extern "C" fn wnd_proc(hwnd: *mut u8, msg: u32, wp: usize, lp: isize) -> isize {
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+fn to_utf16(s: &str) -> Vec<u16> {
+    let mut out = Vec::with_capacity(s.len() + 1);
+    for ch in s.chars() {
+        let mut buf = [0u16; 2];
+        let n = ch.encode_utf16(&mut buf).len();
+        out.extend_from_slice(&buf[..n]);
+    }
+    out.push(0);
+    out
+}
+
+fn map_win32_vk(vk: u32) -> KeyCode {
+    match vk {
+        0x41 => KeyCode::KeyA,
+        0x42 => KeyCode::KeyB,
+        0x43 => KeyCode::KeyC,
+        0x44 => KeyCode::KeyD,
+        0x45 => KeyCode::KeyE,
+        0x46 => KeyCode::KeyF,
+        0x47 => KeyCode::KeyG,
+        0x48 => KeyCode::KeyH,
+        0x49 => KeyCode::KeyI,
+        0x4A => KeyCode::KeyJ,
+        0x4B => KeyCode::KeyK,
+        0x4C => KeyCode::KeyL,
+        0x4D => KeyCode::KeyM,
+        0x4E => KeyCode::KeyN,
+        0x4F => KeyCode::KeyO,
+        0x50 => KeyCode::KeyP,
+        0x51 => KeyCode::KeyQ,
+        0x52 => KeyCode::KeyR,
+        0x53 => KeyCode::KeyS,
+        0x54 => KeyCode::KeyT,
+        0x55 => KeyCode::KeyU,
+        0x56 => KeyCode::KeyV,
+        0x57 => KeyCode::KeyW,
+        0x58 => KeyCode::KeyX,
+        0x59 => KeyCode::KeyY,
+        0x5A => KeyCode::KeyZ,
+        0x30 => KeyCode::Digit0,
+        0x31 => KeyCode::Digit1,
+        0x32 => KeyCode::Digit2,
+        0x33 => KeyCode::Digit3,
+        0x34 => KeyCode::Digit4,
+        0x35 => KeyCode::Digit5,
+        0x36 => KeyCode::Digit6,
+        0x37 => KeyCode::Digit7,
+        0x38 => KeyCode::Digit8,
+        0x39 => KeyCode::Digit9,
+        0x1B => KeyCode::Escape,
+        0x0D => KeyCode::Enter,
+        0x09 => KeyCode::Tab,
+        0x20 => KeyCode::Space,
+        0x08 => KeyCode::Backspace,
+        0x26 => KeyCode::ArrowUp,
+        0x28 => KeyCode::ArrowDown,
+        0x25 => KeyCode::ArrowLeft,
+        0x27 => KeyCode::ArrowRight,
+        other => KeyCode::Unknown(other),
+    }
+}
+
+pub(crate) struct PlatformWindow {
+    hinstance: *mut u8,
+    hwnd: *mut u8,
+    width: u32,
+    height: u32,
+    focused: bool,
+    cursor_visible: bool,
+    cursor_grabbed: bool,
+    last_cursor: Option<(f64, f64)>,
+    fullscreen: bool,
+    ime_allowed: bool,
+    pending_events: Vec<Event>,
+    closed: bool,
+    redraw_pending: bool,
+}
+
+impl PlatformWindow {
+    pub(crate) fn new(attrs: &WindowAttributes) -> WindowResult<PlatformWindow> {
+        if attrs.width == 0 || attrs.height == 0 {
+            return Err(WindowError::InvalidParameter(
+                "window width and height must be non-zero".to_string(),
+            ));
+        }
+        unsafe {
+            let hinstance = GetModuleHandleW(ptr::null());
+            let class_name = to_utf16("FeroWindowClass");
+            let wc = WndClassExW {
+                cb_size: std::mem::size_of::<WndClassExW>() as u32,
+                style: 0x0003, // CS_HREDRAW | CS_VREDRAW
+                lpfn_wnd_proc: wnd_proc,
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: hinstance,
+                h_icon: ptr::null_mut(),
+                h_cursor: ptr::null_mut(),
+                hbr_background: ptr::null_mut(),
+                lpsz_menu_name: ptr::null(),
+                lpsz_class_name: class_name.as_ptr(),
+                h_icon_sm: ptr::null_mut(),
+            };
+            let _ = RegisterClassExW(&wc as *const WndClassExW);
+            let title_w = to_utf16(&attrs.title);
+            let style: u32 = if attrs.decorated {
+                if attrs.resizable {
+                    0x00CF0000 // WS_OVERLAPPEDWINDOW
+                } else {
+                    0x00CA0000
+                }
+            } else {
+                0x80000000 // WS_POPUP
+            };
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                title_w.as_ptr(),
+                style,
+                100,
+                100,
+                attrs.width as i32,
+                attrs.height as i32,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                hinstance,
+                ptr::null_mut(),
+            );
+            if hwnd.is_null() {
+                return Err(WindowError::Platform(
+                    "CreateWindowExW returned null".to_string(),
+                ));
+            }
+            // Enable native Win32 file drag-and-drop (WM_DROPFILES) via shell32.dll
+            let shell32 = LoadLibraryA(b"shell32.dll\0".as_ptr());
+            if !shell32.is_null() {
+                let da = GetProcAddress(shell32, b"DragAcceptFiles\0".as_ptr());
+                if !da.is_null() {
+                    let f: extern "C" fn(*mut u8, i32) = transmute(da);
+                    f(hwnd, 1);
+                }
+            }
+            if attrs.visible {
+                ShowWindow(hwnd, 5); // SW_SHOW
+            }
+            Ok(PlatformWindow {
+                hinstance,
+                hwnd,
+                width: attrs.width,
+                height: attrs.height,
+                focused: attrs.visible,
+                cursor_visible: true,
+                cursor_grabbed: false,
+                last_cursor: None,
+                fullscreen: false,
+                ime_allowed: true,
+                pending_events: Vec::new(),
+                closed: false,
+                redraw_pending: true,
+            })
+        }
+    }
+
+    pub(crate) fn raw_handle(&self) -> RawWindowHandle {
+        RawWindowHandle::Win32 {
+            hinstance: self.hinstance,
+            hwnd: self.hwnd,
+        }
+    }
+
+    pub(crate) fn set_title(&mut self, title: &str) {
+        let w = to_utf16(title);
+        unsafe {
+            let _ = SetWindowTextW(self.hwnd, w.as_ptr());
+        }
+    }
+
+    pub(crate) fn logical_size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub(crate) fn inner_size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub(crate) fn scale_factor(&self) -> f64 {
+        1.0
+    }
+
+    pub(crate) fn request_redraw(&mut self) {
+        self.redraw_pending = true;
+    }
+
+    pub(crate) fn is_focused(&self) -> bool {
+        self.focused
+    }
+
+    pub(crate) fn set_cursor_visible(&mut self, visible: bool) {
+        if self.cursor_visible != visible {
+            self.cursor_visible = visible;
+            unsafe {
+                let _ = ShowCursor(if visible { 1 } else { 0 });
+            }
+        }
+    }
+
+    pub(crate) fn set_cursor_grab(&mut self, grabbed: bool) {
+        self.cursor_grabbed = grabbed;
+        unsafe {
+            if grabbed {
+                let mut r = Rect {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                if GetWindowRect(self.hwnd, &mut r as *mut Rect) != 0 {
+                    let _ = ClipCursor(&r as *const Rect);
+                }
+            } else {
+                let _ = ClipCursor(ptr::null());
+            }
+        }
+    }
+
+    pub(crate) fn set_fullscreen(&mut self, fullscreen: bool) {
+        self.fullscreen = fullscreen;
+        unsafe {
+            let _ = ShowWindow(self.hwnd, if fullscreen { 3 } else { 1 }); // SW_MAXIMIZE / SW_SHOWNORMAL
+        }
+    }
+
+    pub(crate) fn set_ime_allowed(&mut self, allowed: bool) {
+        if self.ime_allowed != allowed {
+            self.ime_allowed = allowed;
+            self.pending_events.push(Event::Ime(if allowed {
+                ImeEvent::Enabled
+            } else {
+                ImeEvent::Disabled
+            }));
+        }
+    }
+
+    pub(crate) fn set_ime_cursor_area(&mut self, x: i32, y: i32, width: u32, height: u32) {
+        unsafe {
+            let imm = LoadLibraryA(b"imm32.dll\0".as_ptr());
+            if imm.is_null() {
+                return;
+            }
+            let get_ctx_p = GetProcAddress(imm, b"ImmGetContext\0".as_ptr());
+            let set_win_p = GetProcAddress(imm, b"ImmSetCompositionWindow\0".as_ptr());
+            let rel_ctx_p = GetProcAddress(imm, b"ImmReleaseContext\0".as_ptr());
+            if !get_ctx_p.is_null() && !set_win_p.is_null() && !rel_ctx_p.is_null() {
+                let get_ctx: extern "C" fn(*mut u8) -> *mut u8 = transmute(get_ctx_p);
+                let set_win: extern "C" fn(*mut u8, *const CompositionForm) -> i32 =
+                    transmute(set_win_p);
+                let rel_ctx: extern "C" fn(*mut u8, *mut u8) -> i32 = transmute(rel_ctx_p);
+                let himc = get_ctx(self.hwnd);
+                if !himc.is_null() {
+                    let cf = CompositionForm {
+                        style: 0x0002, // CFS_POINT
+                        pt_current_pos: Point { x, y },
+                        rc_area: Rect {
+                            left: x,
+                            top: y,
+                            right: x + width as i32,
+                            bottom: y + height as i32,
+                        },
+                    };
+                    let _ = set_win(himc, &cf as *const CompositionForm);
+                    let _ = rel_ctx(self.hwnd, himc);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    pub(crate) fn close(&mut self) {
+        if !self.closed {
+            self.closed = true;
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+
+    pub(crate) fn poll_events(&mut self) -> Vec<Event> {
+        let mut events = std::mem::take(&mut self.pending_events);
+        if self.closed {
+            return events;
+        }
+        unsafe {
+            let mut msg = Msg {
+                hwnd: ptr::null_mut(),
+                message: 0,
+                w_param: 0,
+                l_param: 0,
+                time: 0,
+                pt: Point { x: 0, y: 0 },
+            };
+            while PeekMessageW(&mut msg as *mut Msg, self.hwnd, 0, 0, 1) != 0 {
+                match msg.message {
+                    0x0010 | 0x0012 => {
+                        self.closed = true;
+                        events.push(Event::CloseRequested);
+                    }
+                    0x0007 => {
+                        self.focused = true;
+                        events.push(Event::Focused(true));
+                    }
+                    0x0008 => {
+                        self.focused = false;
+                        events.push(Event::Focused(false));
+                    }
+                    0x0100 => events.push(Event::KeyboardInput {
+                        key: map_win32_vk(msg.w_param as u32),
+                        state: ElementState::Pressed,
+                        modifiers: Modifiers::default(),
+                    }),
+                    0x0101 => events.push(Event::KeyboardInput {
+                        key: map_win32_vk(msg.w_param as u32),
+                        state: ElementState::Released,
+                        modifiers: Modifiers::default(),
+                    }),
+                    0x0102 => {
+                        if let Some(ch) = char::from_u32(msg.w_param as u32) {
+                            events.push(Event::CharInput(ch));
+                        }
+                    }
+                    0x0200 => {
+                        let x = ((msg.l_param & 0xffff) as i16) as f64;
+                        let y = (((msg.l_param >> 16) & 0xffff) as i16) as f64;
+                        events.push(Event::CursorMoved { x, y });
+                        if let Some((lx, ly)) = self.last_cursor {
+                            let dx = x - lx;
+                            let dy = y - ly;
+                            if dx != 0.0 || dy != 0.0 {
+                                events.push(Event::MouseMotion { dx, dy });
+                            }
+                        }
+                        self.last_cursor = Some((x, y));
+                    }
+                    0x0201 => events.push(Event::MouseInput {
+                        button: MouseButton::Left,
+                        state: ElementState::Pressed,
+                    }),
+                    0x0202 => events.push(Event::MouseInput {
+                        button: MouseButton::Left,
+                        state: ElementState::Released,
+                    }),
+                    0x0204 => events.push(Event::MouseInput {
+                        button: MouseButton::Right,
+                        state: ElementState::Pressed,
+                    }),
+                    0x0205 => events.push(Event::MouseInput {
+                        button: MouseButton::Right,
+                        state: ElementState::Released,
+                    }),
+                    0x0207 => events.push(Event::MouseInput {
+                        button: MouseButton::Middle,
+                        state: ElementState::Pressed,
+                    }),
+                    0x0208 => events.push(Event::MouseInput {
+                        button: MouseButton::Middle,
+                        state: ElementState::Released,
+                    }),
+                    0x020A => {
+                        let delta = (((msg.w_param >> 16) & 0xffff) as i16) as f64 / 120.0;
+                        events.push(Event::MouseWheel {
+                            delta_x: 0.0,
+                            delta_y: delta,
+                        });
+                    }
+                    0x010D => {
+                        if self.ime_allowed {
+                            events.push(Event::Ime(ImeEvent::Enabled));
+                        }
+                    }
+                    0x010E => {
+                        if self.ime_allowed {
+                            events.push(Event::Ime(ImeEvent::Disabled));
+                        }
+                    }
+                    0x010F => {
+                        if self.ime_allowed {
+                            let imm = LoadLibraryA(b"imm32.dll\0".as_ptr());
+                            if !imm.is_null() {
+                                let get_ctx_p = GetProcAddress(imm, b"ImmGetContext\0".as_ptr());
+                                let get_str_p =
+                                    GetProcAddress(imm, b"ImmGetCompositionStringW\0".as_ptr());
+                                let rel_ctx_p =
+                                    GetProcAddress(imm, b"ImmReleaseContext\0".as_ptr());
+                                if !get_ctx_p.is_null()
+                                    && !get_str_p.is_null()
+                                    && !rel_ctx_p.is_null()
+                                {
+                                    let get_ctx: extern "C" fn(*mut u8) -> *mut u8 =
+                                        transmute(get_ctx_p);
+                                    let get_str: extern "C" fn(*mut u8, u32, *mut u8, u32) -> i32 =
+                                        transmute(get_str_p);
+                                    let rel_ctx: extern "C" fn(*mut u8, *mut u8) -> i32 =
+                                        transmute(rel_ctx_p);
+                                    let himc = get_ctx(self.hwnd);
+                                    if !himc.is_null() {
+                                        // GCS_RESULTSTR = 0x0800, GCS_COMPSTR = 0x0008
+                                        let is_result = (msg.l_param & 0x0800) != 0;
+                                        let flag = if is_result { 0x0800u32 } else { 0x0008u32 };
+                                        let bytes = get_str(himc, flag, ptr::null_mut(), 0);
+                                        if bytes > 0 {
+                                            let mut buf = vec![0u16; (bytes as usize) / 2];
+                                            let _ = get_str(
+                                                himc,
+                                                flag,
+                                                buf.as_mut_ptr() as *mut u8,
+                                                bytes as u32,
+                                            );
+                                            let s = String::from_utf16_lossy(&buf);
+                                            if is_result {
+                                                events.push(Event::Ime(ImeEvent::Commit(s)));
+                                            } else {
+                                                events.push(Event::Ime(ImeEvent::Preedit(s, None)));
+                                            }
+                                        }
+                                        let _ = rel_ctx(self.hwnd, himc);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    0x0233 => {
+                        // WM_DROPFILES
+                        let hdrop = msg.w_param as *mut u8;
+                        let shell32 = LoadLibraryA(b"shell32.dll\0".as_ptr());
+                        if !shell32.is_null() {
+                            let qf_p = GetProcAddress(shell32, b"DragQueryFileW\0".as_ptr());
+                            let df_p = GetProcAddress(shell32, b"DragFinish\0".as_ptr());
+                            if !qf_p.is_null() && !df_p.is_null() {
+                                let qf: extern "C" fn(*mut u8, u32, *mut u16, u32) -> u32 =
+                                    transmute(qf_p);
+                                let df: extern "C" fn(*mut u8) = transmute(df_p);
+                                let count = qf(hdrop, 0xffff_ffff, ptr::null_mut(), 0);
+                                for i in 0..count {
+                                    let len = qf(hdrop, i, ptr::null_mut(), 0);
+                                    let mut buf = vec![0u16; len as usize + 1];
+                                    let _ = qf(hdrop, i, buf.as_mut_ptr(), buf.len() as u32);
+                                    let path = String::from_utf16_lossy(&buf[..len as usize]);
+                                    events.push(Event::DroppedFile(path));
+                                }
+                                df(hdrop);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                let _ = TranslateMessage(&msg as *const Msg);
+                let _ = DispatchMessageW(&msg as *const Msg);
+            }
+            let mut r = Rect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetClientRect(self.hwnd, &mut r as *mut Rect) != 0 {
+                let nw = (r.right - r.left).max(1) as u32;
+                let nh = (r.bottom - r.top).max(1) as u32;
+                if nw != self.width || nh != self.height {
+                    self.width = nw;
+                    self.height = nh;
+                    events.push(Event::Resized {
+                        width: nw,
+                        height: nh,
+                    });
+                }
+            }
+        }
+        if self.redraw_pending {
+            self.redraw_pending = false;
+            events.push(Event::RedrawRequested);
+        }
+        events
+    }
+}
+
+impl Drop for PlatformWindow {
+    fn drop(&mut self) {
+        if self.cursor_grabbed {
+            unsafe {
+                let _ = ClipCursor(ptr::null());
+            }
+        }
+        if !self.closed && !self.hwnd.is_null() {
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}

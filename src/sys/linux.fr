@@ -1,0 +1,1265 @@
+//! Dynamic Linux X11 (`libX11.so.6`) and pure Wayland (`libwayland-client.so.0` + `xdg-shell`)
+//! windowing backend with `WM_DELETE_WINDOW` / `xdg_toplevel`, resize, focus, and pointer events.
+
+use std::{
+    ffi::{CStr, CString},
+    mem::transmute,
+    process::Command,
+    ptr,
+};
+
+use crate::{
+    WindowAttributes,
+    error::{WindowError, WindowResult},
+    event::{
+        ElementState, Event, GamepadId, GamepadState, ImeEvent, KeyCode, Modifiers, MouseButton,
+        RawWindowHandle,
+    },
+};
+
+extern "C" {
+    fn dlopen(filename: *const u8, flags: i32) -> *mut u8;
+    fn dlsym(handle: *mut u8, symbol: *const u8) -> *mut u8;
+    fn dlclose(handle: *mut u8) -> i32;
+    fn open(path: *const u8, flags: i32) -> i32;
+    fn read(fd: i32, buf: *mut u8, count: usize) -> isize;
+    fn close(fd: i32) -> i32;
+}
+
+pub(crate) fn clipboard_get_text() -> WindowResult<String> {
+    let tools: [(&str, &[&str]); 3] = [
+        ("wl-paste", &["-n"]),
+        ("xclip", &["-selection", "clipboard", "-o"]),
+        ("xsel", &["--clipboard", "--output"]),
+    ];
+    for &(cmd, args) in tools.iter() {
+        if let Ok(out) = std::task::block_on(Command::new(cmd).args(args).output()) {
+            if out.status.success() {
+                return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+            }
+        }
+    }
+    Err(WindowError::Platform(
+        "no Linux clipboard utility (wl-paste/xclip/xsel) available".to_string(),
+    ))
+}
+
+pub(crate) fn clipboard_set_text(text: &str) -> WindowResult<()> {
+    let tools: [(&str, &[&str]); 3] = [
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard", "-i"]),
+        ("xsel", &["--clipboard", "--input"]),
+    ];
+    for &(cmd, args) in tools.iter() {
+        if let Ok(mut child) = Command::new(cmd)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = std::task::block_on(std::io::AsyncWriteExt::write_all(
+                    &mut stdin,
+                    text.as_bytes(),
+                ));
+            }
+            if let Ok(status) = std::task::block_on(child.wait()) {
+                if status.success() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Err(WindowError::Platform(
+        "no Linux clipboard utility (wl-copy/xclip/xsel) available".to_string(),
+    ))
+}
+
+#[repr(C)]
+struct LinuxJsEvent {
+    time: u32,
+    value: i16,
+    ty: u8,
+    number: u8,
+}
+
+pub(crate) fn poll_gamepads() -> Vec<GamepadState> {
+    let mut out = Vec::new();
+    const O_RDONLY_NONBLOCK: i32 = 0x800;
+    for idx in 0..4u32 {
+        let path = format!("/dev/input/js{}\0", idx);
+        let fd = unsafe { open(path.as_ptr(), O_RDONLY_NONBLOCK) };
+        if fd < 0 {
+            continue;
+        }
+        let mut st = GamepadState {
+            id: GamepadId(idx),
+            name: format!("Linux Joystick {}", idx),
+            left_stick: (0.0, 0.0),
+            right_stick: (0.0, 0.0),
+            left_trigger: 0.0,
+            right_trigger: 0.0,
+            buttons: 0,
+        };
+        let mut ev = LinuxJsEvent {
+            time: 0,
+            value: 0,
+            ty: 0,
+            number: 0,
+        };
+        let ev_sz = std::mem::size_of::<LinuxJsEvent>();
+        loop {
+            let n = unsafe { read(fd, &mut ev as *mut LinuxJsEvent as *mut u8, ev_sz) };
+            if n != ev_sz as isize {
+                break;
+            }
+            let base_ty = ev.ty & 0x7f;
+            if base_ty == 1 {
+                if ev.number < 32 {
+                    if ev.value != 0 {
+                        st.buttons |= 1u32 << (ev.number as u32);
+                    } else {
+                        st.buttons &= !(1u32 << (ev.number as u32));
+                    }
+                }
+            } else if base_ty == 2 {
+                let f = (ev.value as f32) / 32767.0;
+                match ev.number {
+                    0 => st.left_stick.0 = f,
+                    1 => st.left_stick.1 = f,
+                    2 => st.left_trigger = (f + 1.0) * 0.5,
+                    3 => st.right_stick.0 = f,
+                    4 => st.right_stick.1 = f,
+                    5 => st.right_trigger = (f + 1.0) * 0.5,
+                    _ => {}
+                }
+            }
+        }
+        unsafe {
+            let _ = close(fd);
+        }
+        out.push(st);
+    }
+    out
+}
+
+type FnXStoreName = extern "C" fn(*mut u8, u64, *const u8) -> i32;
+type FnXFlush = extern "C" fn(*mut u8) -> i32;
+type FnXPending = extern "C" fn(*mut u8) -> i32;
+type FnXNextEvent = extern "C" fn(*mut u8, *mut u8) -> i32;
+type FnXLookupKeysym = extern "C" fn(*mut u8, i32) -> u64;
+type FnXDestroyWindow = extern "C" fn(*mut u8, u64) -> i32;
+type FnXCloseDisplay = extern "C" fn(*mut u8) -> i32;
+type FnWlDispatchPending = extern "C" fn(*mut u8) -> i32;
+type FnWlFlush = extern "C" fn(*mut u8) -> i32;
+type FnWlDisconnect = extern "C" fn(*mut u8);
+type FnWlMarshalArray = extern "C" fn(*mut u8, u32, *mut u64);
+type FnWlMarshalArrayCtorVer =
+    extern "C" fn(*mut u8, u32, *mut u64, *const WlInterface, u32) -> *mut u8;
+type FnWlProxyDestroy = extern "C" fn(*mut u8);
+
+#[repr(C)]
+struct WlMessage {
+    name: *const u8,
+    signature: *const u8,
+    types: *const *const WlInterface,
+}
+
+#[repr(C)]
+struct WlInterface {
+    name: *const u8,
+    version: i32,
+    method_count: i32,
+    methods: *const WlMessage,
+    event_count: i32,
+    events: *const WlMessage,
+}
+
+unsafe impl Sync for WlMessage {}
+unsafe impl Sync for WlInterface {}
+
+#[repr(transparent)]
+struct SyncIface1([*const WlInterface; 1]);
+#[repr(transparent)]
+struct SyncIface2([*const WlInterface; 2]);
+#[repr(transparent)]
+struct SyncIface4([*const WlInterface; 4]);
+#[repr(transparent)]
+struct SyncFn1([*const u8; 1]);
+#[repr(transparent)]
+struct SyncFn2([*const u8; 2]);
+
+unsafe impl Sync for SyncIface1 {}
+unsafe impl Sync for SyncIface2 {}
+unsafe impl Sync for SyncIface4 {}
+unsafe impl Sync for SyncFn1 {}
+unsafe impl Sync for SyncFn2 {}
+
+static NULL_TYPES: SyncIface4 = SyncIface4([ptr::null(), ptr::null(), ptr::null(), ptr::null()]);
+
+static XDG_TOPLEVEL_METHODS: [WlMessage; 13] = [
+    WlMessage {
+        name: b"destroy\0".as_ptr(),
+        signature: b"\0".as_ptr(),
+        types: NULL_TYPES.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"set_parent\0".as_ptr(),
+        signature: b"?o\0".as_ptr(),
+        types: NULL_TYPES.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"set_title\0".as_ptr(),
+        signature: b"s\0".as_ptr(),
+        types: NULL_TYPES.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"set_app_id\0".as_ptr(),
+        signature: b"s\0".as_ptr(),
+        types: NULL_TYPES.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"show_window_menu\0".as_ptr(),
+        signature: b"ouii\0".as_ptr(),
+        types: NULL_TYPES.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"move\0".as_ptr(),
+        signature: b"ou\0".as_ptr(),
+        types: NULL_TYPES.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"resize\0".as_ptr(),
+        signature: b"ouu\0".as_ptr(),
+        types: NULL_TYPES.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"set_max_size\0".as_ptr(),
+        signature: b"ii\0".as_ptr(),
+        types: NULL_TYPES.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"set_min_size\0".as_ptr(),
+        signature: b"ii\0".as_ptr(),
+        types: NULL_TYPES.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"set_maximized\0".as_ptr(),
+        signature: b"\0".as_ptr(),
+        types: NULL_TYPES.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"unset_maximized\0".as_ptr(),
+        signature: b"\0".as_ptr(),
+        types: NULL_TYPES.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"set_fullscreen\0".as_ptr(),
+        signature: b"?o\0".as_ptr(),
+        types: NULL_TYPES.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"unset_fullscreen\0".as_ptr(),
+        signature: b"\0".as_ptr(),
+        types: NULL_TYPES.0.as_ptr(),
+    },
+];
+
+static XDG_TOPLEVEL_EVENTS: [WlMessage; 2] = [
+    WlMessage {
+        name: b"configure\0".as_ptr(),
+        signature: b"iia\0".as_ptr(),
+        types: NULL_TYPES.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"close\0".as_ptr(),
+        signature: b"\0".as_ptr(),
+        types: NULL_TYPES.0.as_ptr(),
+    },
+];
+
+static XDG_TOPLEVEL_INTERFACE: WlInterface = WlInterface {
+    name: b"xdg_toplevel\0".as_ptr(),
+    version: 1,
+    method_count: 13,
+    methods: XDG_TOPLEVEL_METHODS.as_ptr(),
+    event_count: 2,
+    events: XDG_TOPLEVEL_EVENTS.as_ptr(),
+};
+
+static XDG_SURFACE_GET_TOPLEVEL_TYPES: SyncIface1 =
+    SyncIface1([&XDG_TOPLEVEL_INTERFACE as *const WlInterface]);
+
+static XDG_SURFACE_METHODS: [WlMessage; 5] = [
+    WlMessage {
+        name: b"destroy\0".as_ptr(),
+        signature: b"\0".as_ptr(),
+        types: NULL_TYPES.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"get_toplevel\0".as_ptr(),
+        signature: b"n\0".as_ptr(),
+        types: XDG_SURFACE_GET_TOPLEVEL_TYPES.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"get_popup\0".as_ptr(),
+        signature: b"n?oo\0".as_ptr(),
+        types: NULL_TYPES.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"set_window_geometry\0".as_ptr(),
+        signature: b"iiii\0".as_ptr(),
+        types: NULL_TYPES.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"ack_configure\0".as_ptr(),
+        signature: b"u\0".as_ptr(),
+        types: NULL_TYPES.0.as_ptr(),
+    },
+];
+
+static XDG_SURFACE_EVENTS: [WlMessage; 1] = [WlMessage {
+    name: b"configure\0".as_ptr(),
+    signature: b"u\0".as_ptr(),
+    types: NULL_TYPES.0.as_ptr(),
+}];
+
+static XDG_SURFACE_INTERFACE: WlInterface = WlInterface {
+    name: b"xdg_surface\0".as_ptr(),
+    version: 1,
+    method_count: 5,
+    methods: XDG_SURFACE_METHODS.as_ptr(),
+    event_count: 1,
+    events: XDG_SURFACE_EVENTS.as_ptr(),
+};
+
+static XDG_WM_BASE_GET_SURFACE_TYPES: SyncIface2 =
+    SyncIface2([&XDG_SURFACE_INTERFACE as *const WlInterface, ptr::null()]);
+
+static XDG_WM_BASE_METHODS: [WlMessage; 4] = [
+    WlMessage {
+        name: b"destroy\0".as_ptr(),
+        signature: b"\0".as_ptr(),
+        types: NULL_TYPES.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"create_positioner\0".as_ptr(),
+        signature: b"n\0".as_ptr(),
+        types: NULL_TYPES.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"get_xdg_surface\0".as_ptr(),
+        signature: b"no\0".as_ptr(),
+        types: XDG_WM_BASE_GET_SURFACE_TYPES.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"pong\0".as_ptr(),
+        signature: b"u\0".as_ptr(),
+        types: NULL_TYPES.0.as_ptr(),
+    },
+];
+
+static XDG_WM_BASE_EVENTS: [WlMessage; 1] = [WlMessage {
+    name: b"ping\0".as_ptr(),
+    signature: b"u\0".as_ptr(),
+    types: NULL_TYPES.0.as_ptr(),
+}];
+
+static XDG_WM_BASE_INTERFACE: WlInterface = WlInterface {
+    name: b"xdg_wm_base\0".as_ptr(),
+    version: 1,
+    method_count: 4,
+    methods: XDG_WM_BASE_METHODS.as_ptr(),
+    event_count: 1,
+    events: XDG_WM_BASE_EVENTS.as_ptr(),
+};
+
+struct WaylandState {
+    compositor: *mut u8,
+    xdg_wm_base: *mut u8,
+    compositor_iface: *const WlInterface,
+    marshal_array: FnWlMarshalArray,
+    marshal_ctor_ver: FnWlMarshalArrayCtorVer,
+    pending_resize: Option<(u32, u32)>,
+    close_requested: bool,
+    configured: bool,
+}
+
+extern "C" fn wl_registry_global(
+    data: *mut u8,
+    registry: *mut u8,
+    name: u32,
+    iface: *const u8,
+    version: u32,
+) {
+    if data.is_null() || iface.is_null() {
+        return;
+    }
+    unsafe {
+        let st = &mut *(data as *mut WaylandState);
+        let iname = CStr::from_ptr(iface).to_string_lossy();
+        if iname == "wl_compositor" && !st.compositor_iface.is_null() {
+            let ver = version.min(4);
+            let mut args: [u64; 4] = [name as u64, iface as usize as u64, ver as u64, 0];
+            st.compositor = (st.marshal_ctor_ver)(
+                registry,
+                0, // wl_registry::bind
+                args.as_mut_ptr(),
+                st.compositor_iface,
+                ver,
+            );
+        } else if iname == "xdg_wm_base" {
+            let ver = 1u32;
+            let mut args: [u64; 4] = [name as u64, iface as usize as u64, ver as u64, 0];
+            st.xdg_wm_base = (st.marshal_ctor_ver)(
+                registry,
+                0, // wl_registry::bind
+                args.as_mut_ptr(),
+                &XDG_WM_BASE_INTERFACE as *const WlInterface,
+                ver,
+            );
+        }
+    }
+}
+
+extern "C" fn wl_registry_global_remove(_data: *mut u8, _registry: *mut u8, _name: u32) {}
+
+extern "C" fn xdg_wm_base_ping(data: *mut u8, wm_base: *mut u8, serial: u32) {
+    if data.is_null() || wm_base.is_null() {
+        return;
+    }
+    unsafe {
+        let st = &*(data as *const WaylandState);
+        let mut args: [u64; 1] = [serial as u64];
+        (st.marshal_array)(wm_base, 3, args.as_mut_ptr()); // pong
+    }
+}
+
+extern "C" fn xdg_surface_configure(data: *mut u8, xdg_surf: *mut u8, serial: u32) {
+    if data.is_null() || xdg_surf.is_null() {
+        return;
+    }
+    unsafe {
+        let st = &mut *(data as *mut WaylandState);
+        let mut args: [u64; 1] = [serial as u64];
+        (st.marshal_array)(xdg_surf, 4, args.as_mut_ptr()); // ack_configure
+        st.configured = true;
+    }
+}
+
+extern "C" fn xdg_toplevel_configure(
+    data: *mut u8,
+    _toplevel: *mut u8,
+    width: i32,
+    height: i32,
+    _states: *mut u8,
+) {
+    if data.is_null() {
+        return;
+    }
+    if width > 0 && height > 0 {
+        unsafe {
+            let st = &mut *(data as *mut WaylandState);
+            st.pending_resize = Some((width as u32, height as u32));
+        }
+    }
+}
+
+extern "C" fn xdg_toplevel_close(data: *mut u8, _toplevel: *mut u8) {
+    if data.is_null() {
+        return;
+    }
+    unsafe {
+        let st = &mut *(data as *mut WaylandState);
+        st.close_requested = true;
+    }
+}
+
+fn map_x11_keysym(ks: u64, raw_code: u32) -> KeyCode {
+    match ks {
+        0x61 | 0x41 => KeyCode::KeyA,
+        0x62 | 0x42 => KeyCode::KeyB,
+        0x63 | 0x43 => KeyCode::KeyC,
+        0x64 | 0x44 => KeyCode::KeyD,
+        0x65 | 0x45 => KeyCode::KeyE,
+        0x66 | 0x46 => KeyCode::KeyF,
+        0x67 | 0x47 => KeyCode::KeyG,
+        0x68 | 0x48 => KeyCode::KeyH,
+        0x69 | 0x49 => KeyCode::KeyI,
+        0x6a | 0x4a => KeyCode::KeyJ,
+        0x6b | 0x4b => KeyCode::KeyK,
+        0x6c | 0x4c => KeyCode::KeyL,
+        0x6d | 0x4d => KeyCode::KeyM,
+        0x6e | 0x4e => KeyCode::KeyN,
+        0x6f | 0x4f => KeyCode::KeyO,
+        0x70 | 0x50 => KeyCode::KeyP,
+        0x71 | 0x51 => KeyCode::KeyQ,
+        0x72 | 0x52 => KeyCode::KeyR,
+        0x73 | 0x53 => KeyCode::KeyS,
+        0x74 | 0x54 => KeyCode::KeyT,
+        0x75 | 0x55 => KeyCode::KeyU,
+        0x76 | 0x56 => KeyCode::KeyV,
+        0x77 | 0x57 => KeyCode::KeyW,
+        0x78 | 0x58 => KeyCode::KeyX,
+        0x79 | 0x59 => KeyCode::KeyY,
+        0x7a | 0x5a => KeyCode::KeyZ,
+        0x30 => KeyCode::Digit0,
+        0x31 => KeyCode::Digit1,
+        0x32 => KeyCode::Digit2,
+        0x33 => KeyCode::Digit3,
+        0x34 => KeyCode::Digit4,
+        0x35 => KeyCode::Digit5,
+        0x36 => KeyCode::Digit6,
+        0x37 => KeyCode::Digit7,
+        0x38 => KeyCode::Digit8,
+        0x39 => KeyCode::Digit9,
+        0xff1b => KeyCode::Escape,
+        0xff0d => KeyCode::Enter,
+        0xff09 => KeyCode::Tab,
+        0x0020 => KeyCode::Space,
+        0xff08 => KeyCode::Backspace,
+        0xff52 => KeyCode::ArrowUp,
+        0xff54 => KeyCode::ArrowDown,
+        0xff51 => KeyCode::ArrowLeft,
+        0xff53 => KeyCode::ArrowRight,
+        _ => KeyCode::Unknown(raw_code),
+    }
+}
+
+type FnXGrabPointer = extern "C" fn(*mut u8, u64, i32, u32, i32, i32, u64, u64, u64) -> i32;
+type FnXUngrabPointer = extern "C" fn(*mut u8, u64) -> i32;
+
+enum LinuxBackend {
+    X11 {
+        lib: *mut u8,
+        display: *mut u8,
+        window: u64,
+        wm_delete_window: u64,
+        store_name: FnXStoreName,
+        flush: FnXFlush,
+        pending: FnXPending,
+        next_event: FnXNextEvent,
+        lookup_keysym: Option<FnXLookupKeysym>,
+        grab_pointer: Option<FnXGrabPointer>,
+        ungrab_pointer: Option<FnXUngrabPointer>,
+        destroy_window: FnXDestroyWindow,
+        close_display: FnXCloseDisplay,
+    },
+    Wayland {
+        lib: *mut u8,
+        display: *mut u8,
+        registry: *mut u8,
+        surface: *mut u8,
+        xdg_surface: *mut u8,
+        xdg_toplevel: *mut u8,
+        state: *mut WaylandState,
+        marshal_array: FnWlMarshalArray,
+        proxy_destroy: FnWlProxyDestroy,
+        dispatch_pending: FnWlDispatchPending,
+        flush: FnWlFlush,
+        disconnect: FnWlDisconnect,
+    },
+}
+
+pub(crate) struct PlatformWindow {
+    backend: LinuxBackend,
+    width: u32,
+    height: u32,
+    focused: bool,
+    cursor_visible: bool,
+    cursor_grabbed: bool,
+    last_cursor: Option<(f64, f64)>,
+    fullscreen: bool,
+    ime_allowed: bool,
+    pending_events: Vec<Event>,
+    closed: bool,
+    redraw_pending: bool,
+}
+
+unsafe fn try_open_wayland(attrs: &WindowAttributes) -> Option<LinuxBackend> {
+    let lib = dlopen(b"libwayland-client.so.0\0".as_ptr(), 2);
+    if lib.is_null() {
+        return None;
+    }
+    let conn_p = dlsym(lib, b"wl_display_connect\0".as_ptr());
+    let rt_p = dlsym(lib, b"wl_display_roundtrip\0".as_ptr());
+    let disp_p = dlsym(lib, b"wl_display_dispatch_pending\0".as_ptr());
+    let flush_p = dlsym(lib, b"wl_display_flush\0".as_ptr());
+    let disc_p = dlsym(lib, b"wl_display_disconnect\0".as_ptr());
+    let ma_p = dlsym(lib, b"wl_proxy_marshal_array\0".as_ptr());
+    let mac_p = dlsym(lib, b"wl_proxy_marshal_array_constructor\0".as_ptr());
+    let macv_p = dlsym(
+        lib,
+        b"wl_proxy_marshal_array_constructor_versioned\0".as_ptr(),
+    );
+    let add_l_p = dlsym(lib, b"wl_proxy_add_listener\0".as_ptr());
+    let dest_p = dlsym(lib, b"wl_proxy_destroy\0".as_ptr());
+    let reg_iface = dlsym(lib, b"wl_registry_interface\0".as_ptr()) as *const WlInterface;
+    let comp_iface = dlsym(lib, b"wl_compositor_interface\0".as_ptr()) as *const WlInterface;
+    let surf_iface = dlsym(lib, b"wl_surface_interface\0".as_ptr()) as *const WlInterface;
+
+    if conn_p.is_null()
+        || rt_p.is_null()
+        || disp_p.is_null()
+        || flush_p.is_null()
+        || disc_p.is_null()
+        || ma_p.is_null()
+        || mac_p.is_null()
+        || macv_p.is_null()
+        || add_l_p.is_null()
+        || dest_p.is_null()
+        || reg_iface.is_null()
+        || comp_iface.is_null()
+        || surf_iface.is_null()
+    {
+        let _ = dlclose(lib);
+        return None;
+    }
+    let connect: extern "C" fn(*const u8) -> *mut u8 = transmute(conn_p);
+    let roundtrip: extern "C" fn(*mut u8) -> i32 = transmute(rt_p);
+    let dispatch_pending: FnWlDispatchPending = transmute(disp_p);
+    let flush: FnWlFlush = transmute(flush_p);
+    let disconnect: FnWlDisconnect = transmute(disc_p);
+    let marshal_array: FnWlMarshalArray = transmute(ma_p);
+    let marshal_ctor: extern "C" fn(*mut u8, u32, *mut u64, *const WlInterface) -> *mut u8 =
+        transmute(mac_p);
+    let marshal_ctor_ver: FnWlMarshalArrayCtorVer = transmute(macv_p);
+    let add_listener: extern "C" fn(*mut u8, *const *const u8, *mut u8) -> i32 = transmute(add_l_p);
+    let proxy_destroy: FnWlProxyDestroy = transmute(dest_p);
+
+    let display = connect(ptr::null());
+    if display.is_null() {
+        let _ = dlclose(lib);
+        return None;
+    }
+
+    let state = Box::into_raw(Box::new(WaylandState {
+        compositor: ptr::null_mut(),
+        xdg_wm_base: ptr::null_mut(),
+        compositor_iface: comp_iface,
+        marshal_array,
+        marshal_ctor_ver,
+        pending_resize: None,
+        close_requested: false,
+        configured: false,
+    }));
+
+    // wl_display::get_registry (opcode 1)
+    let mut reg_args: [u64; 1] = [0];
+    let registry = marshal_ctor(display, 1, reg_args.as_mut_ptr(), reg_iface);
+    if !registry.is_null() {
+        static REG_LISTENER: SyncFn2 = SyncFn2([
+            wl_registry_global as *const u8,
+            wl_registry_global_remove as *const u8,
+        ]);
+        let _ = add_listener(registry, REG_LISTENER.0.as_ptr(), state as *mut u8);
+        let _ = roundtrip(display);
+    }
+
+    let mut surface: *mut u8 = ptr::null_mut();
+    let mut xdg_surface: *mut u8 = ptr::null_mut();
+    let mut xdg_toplevel: *mut u8 = ptr::null_mut();
+
+    let comp = (*state).compositor;
+    let wm_base = (*state).xdg_wm_base;
+    if !wm_base.is_null() {
+        static WM_LISTENER: SyncFn1 = SyncFn1([xdg_wm_base_ping as *const u8]);
+        let _ = add_listener(wm_base, WM_LISTENER.0.as_ptr(), state as *mut u8);
+    }
+    if !comp.is_null() {
+        // wl_compositor::create_surface (opcode 0)
+        let mut s_args: [u64; 1] = [0];
+        surface = marshal_ctor(comp, 0, s_args.as_mut_ptr(), surf_iface);
+    }
+    if !surface.is_null() && !wm_base.is_null() {
+        // xdg_wm_base::get_xdg_surface (opcode 2)
+        let mut xs_args: [u64; 2] = [0, surface as usize as u64];
+        xdg_surface = marshal_ctor(
+            wm_base,
+            2,
+            xs_args.as_mut_ptr(),
+            &XDG_SURFACE_INTERFACE as *const WlInterface,
+        );
+        if !xdg_surface.is_null() {
+            static XS_LISTENER: SyncFn1 = SyncFn1([xdg_surface_configure as *const u8]);
+            let _ = add_listener(xdg_surface, XS_LISTENER.0.as_ptr(), state as *mut u8);
+
+            // xdg_surface::get_toplevel (opcode 1)
+            let mut tl_args: [u64; 1] = [0];
+            xdg_toplevel = marshal_ctor(
+                xdg_surface,
+                1,
+                tl_args.as_mut_ptr(),
+                &XDG_TOPLEVEL_INTERFACE as *const WlInterface,
+            );
+            if !xdg_toplevel.is_null() {
+                static TL_LISTENER: SyncFn2 = SyncFn2([
+                    xdg_toplevel_configure as *const u8,
+                    xdg_toplevel_close as *const u8,
+                ]);
+                let _ = add_listener(xdg_toplevel, TL_LISTENER.0.as_ptr(), state as *mut u8);
+
+                let ctitle = CString::new(attrs.title.as_str())
+                    .unwrap_or_else(|_| CString::new("Fero").unwrap());
+                let mut t_args: [u64; 1] = [ctitle.as_ptr() as usize as u64];
+                marshal_array(xdg_toplevel, 2, t_args.as_mut_ptr()); // set_title
+            }
+            // wl_surface::commit (opcode 6) so compositor sends initial configure
+            marshal_array(surface, 6, ptr::null_mut());
+            let _ = roundtrip(display);
+        }
+    }
+
+    Some(LinuxBackend::Wayland {
+        lib,
+        display,
+        registry,
+        surface,
+        xdg_surface,
+        xdg_toplevel,
+        state,
+        marshal_array,
+        proxy_destroy,
+        dispatch_pending,
+        flush,
+        disconnect,
+    })
+}
+
+impl PlatformWindow {
+    pub(crate) fn new(attrs: &WindowAttributes) -> WindowResult<PlatformWindow> {
+        if attrs.width == 0 || attrs.height == 0 {
+            return Err(WindowError::InvalidParameter(
+                "window width and height must be non-zero".to_string(),
+            ));
+        }
+        unsafe {
+            let lib = dlopen(b"libX11.so.6\0".as_ptr(), 2);
+            if lib.is_null() {
+                if let Some(wl) = try_open_wayland(attrs) {
+                    return Ok(PlatformWindow {
+                        backend: wl,
+                        width: attrs.width,
+                        height: attrs.height,
+                        focused: attrs.visible,
+                        cursor_visible: true,
+                        cursor_grabbed: false,
+                        last_cursor: None,
+                        fullscreen: false,
+                        ime_allowed: true,
+                        pending_events: Vec::new(),
+                        closed: false,
+                        redraw_pending: true,
+                    });
+                }
+                return Err(WindowError::Platform(
+                    "failed to load libX11.so.6 or libwayland-client.so.0".to_string(),
+                ));
+            }
+            let open_p = dlsym(lib, b"XOpenDisplay\0".as_ptr());
+            let def_scr_p = dlsym(lib, b"XDefaultScreen\0".as_ptr());
+            let root_p = dlsym(lib, b"XRootWindow\0".as_ptr());
+            let create_p = dlsym(lib, b"XCreateSimpleWindow\0".as_ptr());
+            let store_p = dlsym(lib, b"XStoreName\0".as_ptr());
+            let sel_p = dlsym(lib, b"XSelectInput\0".as_ptr());
+            let map_p = dlsym(lib, b"XMapWindow\0".as_ptr());
+            let flush_p = dlsym(lib, b"XFlush\0".as_ptr());
+            let pend_p = dlsym(lib, b"XPending\0".as_ptr());
+            let next_p = dlsym(lib, b"XNextEvent\0".as_ptr());
+            let keysym_p = dlsym(lib, b"XLookupKeysym\0".as_ptr());
+            let grab_p = dlsym(lib, b"XGrabPointer\0".as_ptr());
+            let ungrab_p = dlsym(lib, b"XUngrabPointer\0".as_ptr());
+            let dest_p = dlsym(lib, b"XDestroyWindow\0".as_ptr());
+            let close_p = dlsym(lib, b"XCloseDisplay\0".as_ptr());
+            let intern_p = dlsym(lib, b"XInternAtom\0".as_ptr());
+            let wm_proto_p = dlsym(lib, b"XSetWMProtocols\0".as_ptr());
+
+            if open_p.is_null()
+                || def_scr_p.is_null()
+                || root_p.is_null()
+                || create_p.is_null()
+                || store_p.is_null()
+                || sel_p.is_null()
+                || map_p.is_null()
+                || flush_p.is_null()
+                || pend_p.is_null()
+                || next_p.is_null()
+                || dest_p.is_null()
+                || close_p.is_null()
+            {
+                let _ = dlclose(lib);
+                return Err(WindowError::Platform(
+                    "missing required X11 symbols in libX11.so.6".to_string(),
+                ));
+            }
+
+            let open_display: extern "C" fn(*const u8) -> *mut u8 = transmute(open_p);
+            let default_screen: extern "C" fn(*mut u8) -> i32 = transmute(def_scr_p);
+            let root_window: extern "C" fn(*mut u8, i32) -> u64 = transmute(root_p);
+            let create_simple: extern "C" fn(
+                *mut u8,
+                u64,
+                i32,
+                i32,
+                u32,
+                u32,
+                u32,
+                u64,
+                u64,
+            ) -> u64 = transmute(create_p);
+            let store_name: FnXStoreName = transmute(store_p);
+            let select_input: extern "C" fn(*mut u8, u64, isize) -> i32 = transmute(sel_p);
+            let map_window: extern "C" fn(*mut u8, u64) -> i32 = transmute(map_p);
+            let flush: FnXFlush = transmute(flush_p);
+            let pending: FnXPending = transmute(pend_p);
+            let next_event: FnXNextEvent = transmute(next_p);
+            let lookup_keysym: Option<FnXLookupKeysym> = if keysym_p.is_null() {
+                None
+            } else {
+                Some(transmute(keysym_p))
+            };
+            let grab_pointer: Option<FnXGrabPointer> = if grab_p.is_null() {
+                None
+            } else {
+                Some(transmute(grab_p))
+            };
+            let ungrab_pointer: Option<FnXUngrabPointer> = if ungrab_p.is_null() {
+                None
+            } else {
+                Some(transmute(ungrab_p))
+            };
+            let destroy_window: FnXDestroyWindow = transmute(dest_p);
+            let close_display: FnXCloseDisplay = transmute(close_p);
+
+            let display = open_display(ptr::null());
+            if display.is_null() {
+                let _ = dlclose(lib);
+                if let Some(wl) = try_open_wayland(attrs) {
+                    return Ok(PlatformWindow {
+                        backend: wl,
+                        width: attrs.width,
+                        height: attrs.height,
+                        focused: attrs.visible,
+                        cursor_visible: true,
+                        cursor_grabbed: false,
+                        last_cursor: None,
+                        fullscreen: false,
+                        ime_allowed: true,
+                        pending_events: Vec::new(),
+                        closed: false,
+                        redraw_pending: true,
+                    });
+                }
+                return Err(WindowError::Platform(
+                    "XOpenDisplay returned null and Wayland connect failed".to_string(),
+                ));
+            }
+            let screen = default_screen(display);
+            let root = root_window(display, screen);
+            let window = create_simple(display, root, 100, 100, attrs.width, attrs.height, 0, 0, 0);
+            let ctitle =
+                CString::new(attrs.title.as_str()).unwrap_or_else(|_| CString::new("").unwrap());
+            store_name(display, window, ctitle.as_ptr());
+
+            // Register WM_DELETE_WINDOW protocol so window-manager close emits CloseRequested.
+            let mut wm_delete_window = 0u64;
+            if !intern_p.is_null() && !wm_proto_p.is_null() {
+                let intern_atom: extern "C" fn(*mut u8, *const u8, i32) -> u64 =
+                    transmute(intern_p);
+                let set_wm_protocols: extern "C" fn(*mut u8, u64, *mut u64, i32) -> i32 =
+                    transmute(wm_proto_p);
+                wm_delete_window = intern_atom(display, b"WM_DELETE_WINDOW\0".as_ptr(), 0);
+                if wm_delete_window != 0 {
+                    let mut atom = wm_delete_window;
+                    let _ = set_wm_protocols(display, window, &mut atom as *mut u64, 1);
+                }
+            }
+
+            // KeyPress | KeyRelease | ButtonPress | ButtonRelease | PointerMotion |
+            // Exposure | StructureNotify | FocusChange
+            let mask: isize = (1 << 0)
+                | (1 << 1)
+                | (1 << 2)
+                | (1 << 3)
+                | (1 << 6)
+                | (1 << 15)
+                | (1 << 17)
+                | (1 << 21);
+            select_input(display, window, mask);
+            if attrs.visible {
+                map_window(display, window);
+            }
+            flush(display);
+
+            Ok(PlatformWindow {
+                backend: LinuxBackend::X11 {
+                    lib,
+                    display,
+                    window,
+                    wm_delete_window,
+                    store_name,
+                    flush,
+                    pending,
+                    next_event,
+                    lookup_keysym,
+                    grab_pointer,
+                    ungrab_pointer,
+                    destroy_window,
+                    close_display,
+                },
+                width: attrs.width,
+                height: attrs.height,
+                focused: attrs.visible,
+                cursor_visible: true,
+                cursor_grabbed: false,
+                last_cursor: None,
+                fullscreen: false,
+                ime_allowed: true,
+                pending_events: Vec::new(),
+                closed: false,
+                redraw_pending: true,
+            })
+        }
+    }
+
+    pub(crate) fn raw_handle(&self) -> RawWindowHandle {
+        match &self.backend {
+            LinuxBackend::X11 {
+                display, window, ..
+            } => RawWindowHandle::Xlib {
+                display: *display,
+                window: *window,
+            },
+            LinuxBackend::Wayland {
+                display, surface, ..
+            } => RawWindowHandle::Wayland {
+                display: *display,
+                surface: *surface,
+            },
+        }
+    }
+
+    pub(crate) fn set_title(&mut self, title: &str) {
+        let ctitle = CString::new(title).unwrap_or_else(|_| CString::new("").unwrap());
+        match &self.backend {
+            LinuxBackend::X11 {
+                display,
+                window,
+                store_name,
+                flush,
+                ..
+            } => {
+                store_name(*display, *window, ctitle.as_ptr());
+                flush(*display);
+            }
+            LinuxBackend::Wayland {
+                display,
+                xdg_toplevel,
+                marshal_array,
+                flush,
+                ..
+            } => {
+                if !xdg_toplevel.is_null() {
+                    let mut args: [u64; 1] = [ctitle.as_ptr() as usize as u64];
+                    marshal_array(*xdg_toplevel, 2, args.as_mut_ptr());
+                    let _ = flush(*display);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn logical_size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub(crate) fn inner_size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub(crate) fn scale_factor(&self) -> f64 {
+        1.0
+    }
+
+    pub(crate) fn request_redraw(&mut self) {
+        self.redraw_pending = true;
+    }
+
+    pub(crate) fn is_focused(&self) -> bool {
+        self.focused
+    }
+
+    pub(crate) fn set_cursor_visible(&mut self, visible: bool) {
+        self.cursor_visible = visible;
+    }
+
+    pub(crate) fn set_cursor_grab(&mut self, grabbed: bool) {
+        self.cursor_grabbed = grabbed;
+        if let LinuxBackend::X11 {
+            display,
+            window,
+            grab_pointer,
+            ungrab_pointer,
+            flush,
+            ..
+        } = &self.backend
+        {
+            if grabbed {
+                if let Some(grab) = *grab_pointer {
+                    let _ = grab(*display, *window, 1, 0, 1, 1, *window, 0, 0);
+                }
+            } else if let Some(ungrab) = *ungrab_pointer {
+                let _ = ungrab(*display, 0);
+            }
+            flush(*display);
+        }
+    }
+
+    pub(crate) fn set_fullscreen(&mut self, fullscreen: bool) {
+        self.fullscreen = fullscreen;
+        if let LinuxBackend::Wayland {
+            display,
+            xdg_toplevel,
+            marshal_array,
+            flush,
+            ..
+        } = &self.backend
+        {
+            if !xdg_toplevel.is_null() {
+                if fullscreen {
+                    let mut args: [u64; 1] = [0]; // NULL wl_output = current output
+                    marshal_array(*xdg_toplevel, 11, args.as_mut_ptr());
+                } else {
+                    marshal_array(*xdg_toplevel, 12, ptr::null_mut());
+                }
+                let _ = flush(*display);
+            }
+        }
+    }
+
+    pub(crate) fn set_ime_allowed(&mut self, allowed: bool) {
+        self.ime_allowed = allowed;
+        self.pending_events.push(Event::Ime(if allowed {
+            ImeEvent::Enabled
+        } else {
+            ImeEvent::Disabled
+        }));
+    }
+
+    pub(crate) fn set_ime_cursor_area(&mut self, _x: i32, _y: i32, _width: u32, _height: u32) {}
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    pub(crate) fn close(&mut self) {
+        self.closed = true;
+    }
+
+    pub(crate) fn poll_events(&mut self) -> Vec<Event> {
+        let mut events = std::mem::take(&mut self.pending_events);
+        if self.closed {
+            return events;
+        }
+        match &self.backend {
+            LinuxBackend::Wayland {
+                display,
+                state,
+                dispatch_pending,
+                flush,
+                ..
+            } => {
+                let _ = dispatch_pending(*display);
+                let _ = flush(*display);
+                unsafe {
+                    let st = &mut **state;
+                    if let Some((w, h)) = st.pending_resize.take() {
+                        if w != self.width || h != self.height {
+                            self.width = w;
+                            self.height = h;
+                            events.push(Event::Resized {
+                                width: w,
+                                height: h,
+                            });
+                        }
+                    }
+                    if st.close_requested {
+                        st.close_requested = false;
+                        self.closed = true;
+                        events.push(Event::CloseRequested);
+                    }
+                }
+            }
+            LinuxBackend::X11 {
+                display,
+                wm_delete_window,
+                pending,
+                next_event,
+                lookup_keysym,
+                ..
+            } => {
+                let mut xev = [0u8; 192];
+                while pending(*display) > 0 {
+                    next_event(*display, xev.as_mut_ptr());
+                    let etype = i32::from_ne_bytes([xev[0], xev[1], xev[2], xev[3]]);
+                    match etype {
+                        2 | 3 => {
+                            let state = if etype == 2 {
+                                ElementState::Pressed
+                            } else {
+                                ElementState::Released
+                            };
+                            let mod_mask = u32::from_ne_bytes([xev[80], xev[81], xev[82], xev[83]]);
+                            let keycode = u32::from_ne_bytes([xev[84], xev[85], xev[86], xev[87]]);
+                            let key = match *lookup_keysym {
+                                Some(lk) => map_x11_keysym(lk(xev.as_mut_ptr(), 0), keycode),
+                                None => KeyCode::Unknown(keycode),
+                            };
+                            let modifiers = Modifiers {
+                                shift: (mod_mask & 1) != 0,
+                                ctrl: (mod_mask & 4) != 0,
+                                alt: (mod_mask & 8) != 0,
+                                meta: (mod_mask & 64) != 0,
+                            };
+                            events.push(Event::KeyboardInput {
+                                key,
+                                state,
+                                modifiers,
+                            });
+                        }
+                        4 | 5 => {
+                            let state = if etype == 4 {
+                                ElementState::Pressed
+                            } else {
+                                ElementState::Released
+                            };
+                            let btn = u32::from_ne_bytes([xev[84], xev[85], xev[86], xev[87]]);
+                            let button = match btn {
+                                1 => MouseButton::Left,
+                                2 => MouseButton::Middle,
+                                3 => MouseButton::Right,
+                                other => MouseButton::Other(other as u16),
+                            };
+                            events.push(Event::MouseInput { button, state });
+                        }
+                        6 => {
+                            let x = i32::from_ne_bytes([xev[64], xev[65], xev[66], xev[67]]) as f64;
+                            let y = i32::from_ne_bytes([xev[68], xev[69], xev[70], xev[71]]) as f64;
+                            events.push(Event::CursorMoved { x, y });
+                            if let Some((lx, ly)) = self.last_cursor {
+                                let dx = x - lx;
+                                let dy = y - ly;
+                                if dx != 0.0 || dy != 0.0 {
+                                    events.push(Event::MouseMotion { dx, dy });
+                                }
+                            }
+                            self.last_cursor = Some((x, y));
+                        }
+                        9 => {
+                            self.focused = true;
+                            events.push(Event::Focused(true));
+                        }
+                        10 => {
+                            self.focused = false;
+                            events.push(Event::Focused(false));
+                        }
+                        12 => events.push(Event::RedrawRequested),
+                        22 => {
+                            let w = i32::from_ne_bytes([xev[56], xev[57], xev[58], xev[59]]).max(1)
+                                as u32;
+                            let h = i32::from_ne_bytes([xev[60], xev[61], xev[62], xev[63]]).max(1)
+                                as u32;
+                            if w != self.width || h != self.height {
+                                self.width = w;
+                                self.height = h;
+                                events.push(Event::Resized {
+                                    width: w,
+                                    height: h,
+                                });
+                            }
+                        }
+                        33 => {
+                            let atom = u64::from_ne_bytes([
+                                xev[56], xev[57], xev[58], xev[59], xev[60], xev[61], xev[62],
+                                xev[63],
+                            ]);
+                            if *wm_delete_window != 0 && atom == *wm_delete_window {
+                                self.closed = true;
+                                events.push(Event::CloseRequested);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if self.redraw_pending {
+            self.redraw_pending = false;
+            events.push(Event::RedrawRequested);
+        }
+        events
+    }
+}
+
+impl Drop for PlatformWindow {
+    fn drop(&mut self) {
+        unsafe {
+            match &self.backend {
+                LinuxBackend::X11 {
+                    lib,
+                    display,
+                    window,
+                    destroy_window,
+                    close_display,
+                    ..
+                } => {
+                    if !display.is_null() {
+                        destroy_window(*display, *window);
+                        close_display(*display);
+                    }
+                    if !lib.is_null() {
+                        let _ = dlclose(*lib);
+                    }
+                }
+                LinuxBackend::Wayland {
+                    lib,
+                    display,
+                    registry,
+                    surface,
+                    xdg_surface,
+                    xdg_toplevel,
+                    state,
+                    proxy_destroy,
+                    disconnect,
+                    ..
+                } => {
+                    if !xdg_toplevel.is_null() {
+                        proxy_destroy(*xdg_toplevel);
+                    }
+                    if !xdg_surface.is_null() {
+                        proxy_destroy(*xdg_surface);
+                    }
+                    if !surface.is_null() {
+                        proxy_destroy(*surface);
+                    }
+                    if !state.is_null() {
+                        let st = Box::from_raw(*state);
+                        if !st.xdg_wm_base.is_null() {
+                            proxy_destroy(st.xdg_wm_base);
+                        }
+                        if !st.compositor.is_null() {
+                            proxy_destroy(st.compositor);
+                        }
+                    }
+                    if !registry.is_null() {
+                        proxy_destroy(*registry);
+                    }
+                    if !display.is_null() {
+                        disconnect(*display);
+                    }
+                    if !lib.is_null() {
+                        let _ = dlclose(*lib);
+                    }
+                }
+            }
+        }
+    }
+}

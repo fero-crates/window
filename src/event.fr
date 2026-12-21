@@ -1,0 +1,358 @@
+//! Window, keyboard, and mouse input events.
+
+/// Pressed or released state of a keyboard key or mouse button.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ElementState {
+    /// Button or key was pressed down.
+    Pressed,
+    /// Button or key was released.
+    Released,
+}
+
+/// Mouse button identifier.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MouseButton {
+    /// Primary (left) mouse button.
+    Left,
+    /// Secondary (right) mouse button.
+    Right,
+    /// Middle (wheel) mouse button.
+    Middle,
+    /// Additional mouse button by OS button index.
+    Other(u16),
+}
+
+/// Keyboard modifier flags active during an input event.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Modifiers {
+    /// Shift key held.
+    pub shift: bool,
+    /// Control key held.
+    pub ctrl: bool,
+    /// Alt / Option key held.
+    pub alt: bool,
+    /// Super / Command / Windows key held.
+    pub meta: bool,
+}
+
+/// Physical/virtual keyboard key code.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum KeyCode {
+    /// `A` key.
+    KeyA,
+    /// `B` key.
+    KeyB,
+    /// `C` key.
+    KeyC,
+    /// `D` key.
+    KeyD,
+    /// `E` key.
+    KeyE,
+    /// `F` key.
+    KeyF,
+    /// `G` key.
+    KeyG,
+    /// `H` key.
+    KeyH,
+    /// `I` key.
+    KeyI,
+    /// `J` key.
+    KeyJ,
+    /// `K` key.
+    KeyK,
+    /// `L` key.
+    KeyL,
+    /// `M` key.
+    KeyM,
+    /// `N` key.
+    KeyN,
+    /// `O` key.
+    KeyO,
+    /// `P` key.
+    KeyP,
+    /// `Q` key.
+    KeyQ,
+    /// `R` key.
+    KeyR,
+    /// `S` key.
+    KeyS,
+    /// `T` key.
+    KeyT,
+    /// `U` key.
+    KeyU,
+    /// `V` key.
+    KeyV,
+    /// `W` key.
+    KeyW,
+    /// `X` key.
+    KeyX,
+    /// `Y` key.
+    KeyY,
+    /// `Z` key.
+    KeyZ,
+    /// `0` key.
+    Digit0,
+    /// `1` key.
+    Digit1,
+    /// `2` key.
+    Digit2,
+    /// `3` key.
+    Digit3,
+    /// `4` key.
+    Digit4,
+    /// `5` key.
+    Digit5,
+    /// `6` key.
+    Digit6,
+    /// `7` key.
+    Digit7,
+    /// `8` key.
+    Digit8,
+    /// `9` key.
+    Digit9,
+    /// Escape key.
+    Escape,
+    /// Enter / Return key.
+    Enter,
+    /// Tab key.
+    Tab,
+    /// Spacebar key.
+    Space,
+    /// Backspace / Delete key.
+    Backspace,
+    /// Up arrow key.
+    ArrowUp,
+    /// Down arrow key.
+    ArrowDown,
+    /// Left arrow key.
+    ArrowLeft,
+    /// Right arrow key.
+    ArrowRight,
+    /// Unmapped OS-specific virtual keycode.
+    Unknown(u32),
+}
+
+/// Platform-native window handles exposed for graphics API integration (e.g. `gpu::SurfaceTarget`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RawWindowHandle {
+    /// macOS AppKit handles with a pre-attached `CAMetalLayer`.
+    AppKit {
+        /// Pointer to `NSWindow`.
+        ns_window: *mut u8,
+        /// Pointer to the content `NSView`.
+        ns_view: *mut u8,
+        /// Pointer to the attached `CAMetalLayer`.
+        metal_layer: *mut u8,
+    },
+    /// Linux X11 `Display*` and `Window` XID.
+    Xlib {
+        /// Pointer to X11 `Display`.
+        display: *mut u8,
+        /// X11 `Window` ID.
+        window: u64,
+    },
+    /// Linux Wayland `wl_display*` and `wl_surface*`.
+    Wayland {
+        /// Pointer to `wl_display`.
+        display: *mut u8,
+        /// Pointer to `wl_surface`.
+        surface: *mut u8,
+    },
+    /// Windows `HINSTANCE` and `HWND`.
+    Win32 {
+        /// Module instance handle.
+        hinstance: *mut u8,
+        /// Window handle (`HWND`).
+        hwnd: *mut u8,
+    },
+    /// Browser HTML `<canvas>` handle ID (`js-wasm32`).
+    WebCanvas(u32),
+}
+
+/// Events produced by a [`crate::Window`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// The window content area was resized to `(width, height)` in physical pixels.
+    Resized {
+        /// New width in physical pixels.
+        width: u32,
+        /// New height in physical pixels.
+        height: u32,
+    },
+    /// The user requested to close the window.
+    CloseRequested,
+    /// The window content should be redrawn.
+    RedrawRequested,
+    /// The window gained (`true`) or lost (`false`) keyboard focus.
+    Focused(bool),
+    /// The display HiDPI scale factor changed.
+    ScaleFactorChanged(f64),
+    /// The pointer moved to `(x, y)` in window logical coordinates.
+    CursorMoved {
+        /// Horizontal coordinate from the left edge.
+        x: f64,
+        /// Vertical coordinate from the top edge.
+        y: f64,
+    },
+    /// Relative mouse movement `(dx, dy)` suitable for 3D camera / FPS look controls.
+    MouseMotion {
+        /// Horizontal movement delta.
+        dx: f64,
+        /// Vertical movement delta.
+        dy: f64,
+    },
+    /// A mouse button was pressed or released.
+    MouseInput {
+        /// Which mouse button changed state.
+        button: MouseButton,
+        /// Pressed or released.
+        state: ElementState,
+    },
+    /// The scroll wheel or trackpad scrolled by `(delta_x, delta_y)`.
+    MouseWheel {
+        /// Horizontal scroll delta.
+        delta_x: f64,
+        /// Vertical scroll delta.
+        delta_y: f64,
+    },
+    /// A keyboard key was pressed or released.
+    KeyboardInput {
+        /// Logical/physical key code.
+        key: KeyCode,
+        /// Pressed or released.
+        state: ElementState,
+        /// Modifier keys held during the event.
+        modifiers: Modifiers,
+    },
+    /// Unicode character typed by the user.
+    CharInput(char),
+    /// A file is currently being dragged over the window.
+    HoveredFile(String),
+    /// A file was dropped onto the window.
+    DroppedFile(String),
+    /// A dragged file left the window without being dropped.
+    HoveredFileCancelled,
+    /// Input Method Editor (IME) composition or commit event.
+    Ime(ImeEvent),
+    /// Gamepad connection, disconnection, button, or axis event.
+    Gamepad(GamepadEvent),
+}
+
+/// Input Method Editor (IME) composition lifecycle event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImeEvent {
+    /// IME composition session started or became enabled.
+    Enabled,
+    /// Active pre-edit (uncommitted) composition text and optional byte cursor range.
+    Preedit(String, Option<(usize, usize)>),
+    /// Finalized text committed by the IME.
+    Commit(String),
+    /// IME composition session ended or became disabled.
+    Disabled,
+}
+
+/// Unique identifier for a connected gamepad controller.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct GamepadId(pub u32);
+
+/// Standard gamepad button following the W3C / Xbox / DualSense layout.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum GamepadButton {
+    /// Bottom face button (A / Cross).
+    South,
+    /// Right face button (B / Circle).
+    East,
+    /// Left face button (X / Square).
+    West,
+    /// Top face button (Y / Triangle).
+    North,
+    /// Left shoulder bumper (LB / L1).
+    LeftBumper,
+    /// Right shoulder bumper (RB / R1).
+    RightBumper,
+    /// Back / View / Share button.
+    Back,
+    /// Start / Menu / Options button.
+    Start,
+    /// Home / Guide / PS button.
+    Guide,
+    /// Left analog stick click (L3).
+    LeftThumb,
+    /// Right analog stick click (R3).
+    RightThumb,
+    /// Directional pad up.
+    DPadUp,
+    /// Directional pad down.
+    DPadDown,
+    /// Directional pad left.
+    DPadLeft,
+    /// Directional pad right.
+    DPadRight,
+    /// Additional controller-specific button index.
+    Other(u16),
+}
+
+/// Standard gamepad analog axis.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum GamepadAxis {
+    /// Left stick horizontal axis (`-1.0` left to `1.0` right).
+    LeftStickX,
+    /// Left stick vertical axis (`-1.0` down to `1.0` up).
+    LeftStickY,
+    /// Right stick horizontal axis (`-1.0` left to `1.0` right).
+    RightStickX,
+    /// Right stick vertical axis (`-1.0` down to `1.0` up).
+    RightStickY,
+    /// Left analog trigger (`0.0` released to `1.0` fully pressed).
+    LeftTrigger,
+    /// Right analog trigger (`0.0` released to `1.0` fully pressed).
+    RightTrigger,
+    /// Additional controller-specific axis index.
+    Other(u16),
+}
+
+/// Event emitted when a gamepad connects, disconnects, or changes state.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GamepadEvent {
+    /// A gamepad was connected with `(id, name)`.
+    Connected(GamepadId, String),
+    /// A gamepad was disconnected.
+    Disconnected(GamepadId),
+    /// A gamepad button was pressed or released.
+    ButtonChanged {
+        /// Controller identifier.
+        id: GamepadId,
+        /// Button that changed.
+        button: GamepadButton,
+        /// New pressed or released state.
+        state: ElementState,
+    },
+    /// A gamepad analog axis changed value.
+    AxisChanged {
+        /// Controller identifier.
+        id: GamepadId,
+        /// Axis that changed.
+        axis: GamepadAxis,
+        /// Normalized axis value (`-1.0..=1.0` for sticks, `0.0..=1.0` for triggers).
+        value: f32,
+    },
+}
+
+/// Snapshot of a connected gamepad's current state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GamepadState {
+    /// Controller identifier.
+    pub id: GamepadId,
+    /// Human-readable controller name.
+    pub name: String,
+    /// Left analog stick `(x, y)` in `-1.0..=1.0`.
+    pub left_stick: (f32, f32),
+    /// Right analog stick `(x, y)` in `-1.0..=1.0`.
+    pub right_stick: (f32, f32),
+    /// Left trigger value in `0.0..=1.0`.
+    pub left_trigger: f32,
+    /// Right trigger value in `0.0..=1.0`.
+    pub right_trigger: f32,
+    /// Bitmask of currently pressed standard buttons (`1 << idx`).
+    pub buttons: u32,
+}

@@ -1,0 +1,241 @@
+//! Cross-platform native window creation, input events, and raw graphics handles.
+//!
+//! Supported platforms:
+//!
+//! * **macOS**: Native `AppKit` (`NSWindow` + `NSView`) with an attached `CAMetalLayer`.
+//! * **Linux**: Dynamic X11 (`libX11.so.6`) and pure Wayland (`libwayland-client.so.0` +
+//!   `xdg-shell`).
+//! * **Windows**: Native Win32 (`user32` / `kernel32`).
+//! * **Web (`js-wasm32`)**: Browser HTML `<canvas>` via `std::js`.
+//!
+//! # Examples
+//!
+//! ```
+//! use window::WindowAttributes;
+//!
+//! let attrs = WindowAttributes::default()
+//!     .with_title("Fero App")
+//!     .with_inner_size(1280, 720)
+//!     .with_resizable(true);
+//! assert_eq!(attrs.width, 1280);
+//! assert_eq!(attrs.height, 720);
+//! ```
+
+#![deny(missing_docs)]
+
+mod error;
+mod event;
+mod sys;
+
+pub use error::{WindowError, WindowResult};
+pub use event::{
+    ElementState, Event, GamepadAxis, GamepadButton, GamepadEvent, GamepadId, GamepadState,
+    ImeEvent, KeyCode, Modifiers, MouseButton, RawWindowHandle,
+};
+use sys::PlatformWindow;
+
+/// Reads plain UTF-8 text from the OS system clipboard.
+pub fn clipboard_get_text() -> WindowResult<String> {
+    sys::clipboard_get_text()
+}
+
+/// Writes plain UTF-8 `text` to the OS system clipboard.
+pub fn clipboard_set_text(text: &str) -> WindowResult<()> {
+    sys::clipboard_set_text(text)
+}
+
+/// Returns a snapshot of all currently connected gamepads.
+pub fn connected_gamepads() -> Vec<GamepadState> {
+    sys::poll_gamepads()
+}
+
+/// Configuration options for creating a [`Window`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowAttributes {
+    /// Window title bar text.
+    pub title: String,
+    /// Initial inner content width in logical points.
+    pub width: u32,
+    /// Initial inner content height in logical points.
+    pub height: u32,
+    /// Whether the user can resize the window.
+    pub resizable: bool,
+    /// Whether the window is shown immediately upon creation.
+    pub visible: bool,
+    /// Whether the window has standard OS title bar and border decorations.
+    pub decorated: bool,
+}
+
+impl Default for WindowAttributes {
+    fn default() -> WindowAttributes {
+        WindowAttributes {
+            title: "Fero Window".to_string(),
+            width: 800,
+            height: 600,
+            resizable: true,
+            visible: true,
+            decorated: true,
+        }
+    }
+}
+
+impl WindowAttributes {
+    /// Sets the window title.
+    pub fn with_title(mut self, title: &str) -> WindowAttributes {
+        self.title = title.to_string();
+        self
+    }
+
+    /// Sets the initial inner content `(width, height)` in logical points.
+    pub fn with_inner_size(mut self, width: u32, height: u32) -> WindowAttributes {
+        self.width = width;
+        self.height = height;
+        self
+    }
+
+    /// Configures whether the window is resizable.
+    pub fn with_resizable(mut self, resizable: bool) -> WindowAttributes {
+        self.resizable = resizable;
+        self
+    }
+
+    /// Configures whether the window starts visible.
+    pub fn with_visible(mut self, visible: bool) -> WindowAttributes {
+        self.visible = visible;
+        self
+    }
+
+    /// Configures whether the window has OS title bar and frame decorations.
+    pub fn with_decorated(mut self, decorated: bool) -> WindowAttributes {
+        self.decorated = decorated;
+        self
+    }
+}
+
+/// An OS-native graphical window with an integrated event pump and raw graphics handle.
+pub struct Window {
+    inner: PlatformWindow,
+    pending: Vec<Event>,
+}
+
+impl Window {
+    /// Creates a new native OS window with the specified [`WindowAttributes`].
+    pub fn new(attrs: WindowAttributes) -> WindowResult<Window> {
+        let inner = PlatformWindow::new(&attrs)?;
+        Ok(Window {
+            inner,
+            pending: Vec::new(),
+        })
+    }
+
+    /// Polls all currently queued OS events without blocking.
+    pub fn poll_events(&mut self) -> Vec<Event> {
+        let mut out = std::mem::take(&mut self.pending);
+        out.extend(self.inner.poll_events());
+        out
+    }
+
+    /// Waits for and returns the next [`Event`], or `None` once the window has closed.
+    pub fn wait_event(&mut self) -> Option<Event> {
+        loop {
+            if !self.pending.is_empty() {
+                return Some(self.pending.remove(0));
+            }
+            if self.inner.is_closed() {
+                return None;
+            }
+            let batch = self.inner.poll_events();
+            if !batch.is_empty() {
+                self.pending = batch;
+                return Some(self.pending.remove(0));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+    }
+
+    /// Schedules an [`Event::RedrawRequested`] on the next poll cycle.
+    pub fn request_redraw(&mut self) {
+        self.inner.request_redraw();
+    }
+
+    /// Updates the window's title bar text.
+    pub fn set_title(&mut self, title: &str) {
+        self.inner.set_title(title);
+    }
+
+    /// Returns the window content size in physical pixels (accounting for HiDPI scale factor).
+    pub fn inner_size(&self) -> (u32, u32) {
+        self.inner.inner_size()
+    }
+
+    /// Returns the window content size in logical points.
+    pub fn logical_size(&self) -> (u32, u32) {
+        self.inner.logical_size()
+    }
+
+    /// Returns the current HiDPI backing scale factor (e.g. `2.0` on Retina displays).
+    pub fn scale_factor(&self) -> f64 {
+        self.inner.scale_factor()
+    }
+
+    /// Returns the platform-native [`RawWindowHandle`] for attaching a `gpu::Surface`.
+    pub fn raw_handle(&self) -> RawWindowHandle {
+        self.inner.raw_handle()
+    }
+
+    /// Returns `true` if the window currently has keyboard focus.
+    pub fn is_focused(&self) -> bool {
+        self.inner.is_focused()
+    }
+
+    /// Shows (`true`) or hides (`false`) the mouse cursor over this window.
+    pub fn set_cursor_visible(&mut self, visible: bool) {
+        self.inner.set_cursor_visible(visible);
+    }
+
+    /// Locks/confines (`true`) or releases (`false`) the mouse cursor for relative FPS motion.
+    pub fn set_cursor_grab(&mut self, grabbed: bool) {
+        self.inner.set_cursor_grab(grabbed);
+    }
+
+    /// Enters (`true`) or exits (`false`) fullscreen mode.
+    pub fn set_fullscreen(&mut self, fullscreen: bool) {
+        self.inner.set_fullscreen(fullscreen);
+    }
+
+    /// Enables (`true`) or disables (`false`) Input Method Editor (IME) composition for this
+    /// window.
+    pub fn set_ime_allowed(&mut self, allowed: bool) {
+        self.inner.set_ime_allowed(allowed);
+    }
+
+    /// Hints the OS IME candidate window position at logical rectangle `(x, y, width, height)`.
+    pub fn set_ime_cursor_area(&mut self, x: i32, y: i32, width: u32, height: u32) {
+        self.inner.set_ime_cursor_area(x, y, width, height);
+    }
+
+    /// Reads plain UTF-8 text from the OS system clipboard.
+    pub fn clipboard_get_text(&self) -> WindowResult<String> {
+        sys::clipboard_get_text()
+    }
+
+    /// Writes plain UTF-8 `text` to the OS system clipboard.
+    pub fn clipboard_set_text(&mut self, text: &str) -> WindowResult<()> {
+        sys::clipboard_set_text(text)
+    }
+
+    /// Returns snapshots of all currently connected gamepads.
+    pub fn gamepads(&self) -> Vec<GamepadState> {
+        sys::poll_gamepads()
+    }
+
+    /// Returns `true` if the window has been closed.
+    pub fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+
+    /// Programmatically closes the window.
+    pub fn close(&mut self) {
+        self.inner.close();
+    }
+}
