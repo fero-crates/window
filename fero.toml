@@ -1,9 +1,18 @@
 [package]
 name = "window"
-version = "0.1.0"
+version = "0.1.1"
 description = "Cross-platform native window creation, input events, and raw graphics handles for Fero"
 license = "MIT"
 repository = "https://github.com/fero-crates/window"
 authors = ["Fero Contributors"]
 categories = ["gui", "graphics", "os"]
 keywords = ["window", "appkit", "wayland", "win32", "graphics"]
+
+[features]
+default = ["x11", "wayland", "gamepad"]
+x11 = []
+wayland = []
+gamepad = []
+
+[doc]
+all-features = true

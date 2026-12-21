@@ -60,3 +60,6 @@ jobs:
           fero check -D warnings --target linux-x64
           fero check -D warnings --target windows-x64
           fero check -D warnings --target js-wasm32
+          fero check -D warnings --no-default-features --target linux-x64
+          fero check -D warnings --no-default-features -F wayland --target linux-x64
+          fero check -D warnings --no-default-features -F x11 --target linux-x64

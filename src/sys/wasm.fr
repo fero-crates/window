@@ -47,6 +47,7 @@ pub(crate) fn clipboard_set_text(text: &str) -> WindowResult<()> {
     Ok(())
 }
 
+#[allow(dead_code)]
 pub(crate) fn poll_gamepads() -> Vec<GamepadState> {
     let mut out = Vec::new();
     let nav = global().get("navigator");

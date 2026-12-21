@@ -1,6 +1,8 @@
 //! Dynamic Linux X11 (`libX11.so.6`) and pure Wayland (`libwayland-client.so.0` + `xdg-shell`)
 //! windowing backend with `WM_DELETE_WINDOW` / `xdg_toplevel`, resize, focus, and pointer events.
 
+#![allow(dead_code)]
+
 use std::{
     ffi::{CStr, CString},
     mem::transmute,
@@ -575,6 +577,7 @@ pub(crate) struct PlatformWindow {
     redraw_pending: bool,
 }
 
+#[cfg(feature = "wayland")]
 unsafe fn try_open_wayland(attrs: &WindowAttributes) -> Option<LinuxBackend> {
     let lib = dlopen(b"libwayland-client.so.0\0".as_ptr(), 2);
     if lib.is_null() {
@@ -725,6 +728,21 @@ unsafe fn try_open_wayland(attrs: &WindowAttributes) -> Option<LinuxBackend> {
     })
 }
 
+#[cfg(not(feature = "wayland"))]
+unsafe fn try_open_wayland(_attrs: &WindowAttributes) -> Option<LinuxBackend> {
+    None
+}
+
+#[cfg(feature = "x11")]
+unsafe fn dlopen_x11() -> *mut u8 {
+    dlopen(b"libX11.so.6\0".as_ptr(), 2)
+}
+
+#[cfg(not(feature = "x11"))]
+unsafe fn dlopen_x11() -> *mut u8 {
+    ptr::null_mut()
+}
+
 impl PlatformWindow {
     pub(crate) fn new(attrs: &WindowAttributes) -> WindowResult<PlatformWindow> {
         if attrs.width == 0 || attrs.height == 0 {
@@ -733,7 +751,7 @@ impl PlatformWindow {
             ));
         }
         unsafe {
-            let lib = dlopen(b"libX11.so.6\0".as_ptr(), 2);
+            let lib = dlopen_x11();
             if lib.is_null() {
                 if let Some(wl) = try_open_wayland(attrs) {
                     return Ok(PlatformWindow {

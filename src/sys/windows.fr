@@ -186,6 +186,7 @@ pub(crate) fn clipboard_set_text(text: &str) -> WindowResult<()> {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn poll_gamepads() -> Vec<GamepadState> {
     let mut out = Vec::new();
     unsafe {

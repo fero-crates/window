@@ -45,8 +45,15 @@ pub fn clipboard_set_text(text: &str) -> WindowResult<()> {
 }
 
 /// Returns a snapshot of all currently connected gamepads.
+#[cfg(feature = "gamepad")]
 pub fn connected_gamepads() -> Vec<GamepadState> {
     sys::poll_gamepads()
+}
+
+/// Returns a snapshot of all currently connected gamepads (empty when `gamepad` feature is off).
+#[cfg(not(feature = "gamepad"))]
+pub fn connected_gamepads() -> Vec<GamepadState> {
+    Vec::new()
 }
 
 /// Configuration options for creating a [`Window`].

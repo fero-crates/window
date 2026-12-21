@@ -26,3 +26,9 @@ assert_eq!(attrs.width, 800);
 ## License
 
 MIT
+
+## Feature Flags
+
+- `x11` *(default)*: Dynamic Linux X11 backend (`libX11.so.6`).
+- `wayland` *(default)*: Pure Linux Wayland `xdg-shell` backend (`libwayland-client.so.0`).
+- `gamepad` *(default)*: Native gamepad polling (`GameController` / `XInput` / `/dev/input/js*` / Web Gamepad API).
