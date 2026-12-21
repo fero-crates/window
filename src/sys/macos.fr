@@ -824,8 +824,20 @@ impl PlatformWindow {
                 if ev.is_null() {
                     break;
                 }
+                let ev_ty = msg0_usize(ev, sel(b"type\0"));
                 self.translate_event(ev, &mut events);
-                msg1_void_id(self.app, sel(b"sendEvent:\0"), ev);
+                // Do not forward normal keyDown events (type 10) to NSApp.sendEvent unless the
+                // Command modifier is held (system shortcuts like Cmd+Q/Cmd+M/Cmd+H); otherwise
+                // the default NSWindow/NSView responder triggers NSBeep() on every keypress.
+                let forward_to_app = if ev_ty == 10 {
+                    let flags = msg0_usize(ev, sel(b"modifierFlags\0"));
+                    (flags & (1 << 20)) != 0
+                } else {
+                    true
+                };
+                if forward_to_app {
+                    msg1_void_id(self.app, sel(b"sendEvent:\0"), ev);
+                }
             }
 
             // Detect user clicking the close button via NSWindowDelegate or window visibility.
