@@ -1,5 +1,8 @@
 //! Dynamic Linux X11 (`libX11.so.6`) and pure Wayland (`libwayland-client.so.0` + `xdg-shell`)
-//! windowing backend with `WM_DELETE_WINDOW` / `xdg_toplevel`, resize, focus, and pointer events.
+//! windowing backend with `WM_DELETE_WINDOW` / `xdg_toplevel`, resize, focus, keyboard and
+//! pointer events. On Wayland, input comes from `wl_seat`, cursor grabs use the
+//! `pointer-constraints` + `relative-pointer` protocols and cursors come from the user's
+//! theme via `libwayland-cursor`.
 
 #![allow(dead_code)]
 
@@ -26,6 +29,14 @@ extern "C" {
     fn open(path: *const u8, flags: i32) -> i32;
     fn read(fd: i32, buf: *mut u8, count: usize) -> isize;
     fn close(fd: i32) -> i32;
+    fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+}
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
 }
 
 pub(crate) fn clipboard_get_text() -> WindowResult<String> {
@@ -158,6 +169,31 @@ type FnWlMarshalArray = extern "C" fn(*mut u8, u32, *mut u64);
 type FnWlMarshalArrayCtorVer =
     extern "C" fn(*mut u8, u32, *mut u64, *const WlInterface, u32) -> *mut u8;
 type FnWlProxyDestroy = extern "C" fn(*mut u8);
+type FnWlMarshalArrayCtor = extern "C" fn(*mut u8, u32, *mut u64, *const WlInterface) -> *mut u8;
+type FnWlAddListener = extern "C" fn(*mut u8, *const *const u8, *mut u8) -> i32;
+type FnWlDisplayFd = extern "C" fn(*mut u8) -> i32;
+type FnWlCursorThemeLoad = extern "C" fn(*const u8, i32, *mut u8) -> *mut u8;
+type FnWlCursorThemeGetCursor = extern "C" fn(*mut u8, *const u8) -> *const WlCursor;
+type FnWlCursorImageGetBuffer = extern "C" fn(*const WlCursorImage) -> *mut u8;
+type FnWlCursorThemeDestroy = extern "C" fn(*mut u8);
+
+/// `struct wl_cursor` from libwayland-cursor.
+#[repr(C)]
+struct WlCursor {
+    image_count: u32,
+    images: *const *const WlCursorImage,
+    name: *const u8,
+}
+
+/// `struct wl_cursor_image` from libwayland-cursor.
+#[repr(C)]
+struct WlCursorImage {
+    width: u32,
+    height: u32,
+    hotspot_x: u32,
+    hotspot_y: u32,
+    delay: u32,
+}
 
 #[repr(C)]
 struct WlMessage {
@@ -189,12 +225,18 @@ struct SyncIface4([*const WlInterface; 4]);
 struct SyncFn1([*const u8; 1]);
 #[repr(transparent)]
 struct SyncFn2([*const u8; 2]);
+#[repr(transparent)]
+struct SyncFn5([*const u8; 5]);
+#[repr(transparent)]
+struct SyncIface8([*const WlInterface; 8]);
 
 unsafe impl Sync for SyncIface1 {}
 unsafe impl Sync for SyncIface2 {}
 unsafe impl Sync for SyncIface4 {}
 unsafe impl Sync for SyncFn1 {}
 unsafe impl Sync for SyncFn2 {}
+unsafe impl Sync for SyncFn5 {}
+unsafe impl Sync for SyncIface8 {}
 
 static NULL_TYPES: SyncIface4 = SyncIface4([ptr::null(), ptr::null(), ptr::null(), ptr::null()]);
 
@@ -375,6 +417,185 @@ static XDG_WM_BASE_INTERFACE: WlInterface = WlInterface {
     events: XDG_WM_BASE_EVENTS.as_ptr(),
 };
 
+static NULL_TYPES8: SyncIface8 = SyncIface8([ptr::null(); 8]);
+
+// ---- relative-pointer-unstable-v1 -------------------------------------------
+
+static ZWP_RELATIVE_POINTER_V1_METHODS: [WlMessage; 1] = [WlMessage {
+    name: b"destroy\0".as_ptr(),
+    signature: b"\0".as_ptr(),
+    types: NULL_TYPES8.0.as_ptr(),
+}];
+
+static ZWP_RELATIVE_POINTER_V1_EVENTS: [WlMessage; 1] = [WlMessage {
+    name: b"relative_motion\0".as_ptr(),
+    signature: b"uuffff\0".as_ptr(),
+    types: NULL_TYPES8.0.as_ptr(),
+}];
+
+static ZWP_RELATIVE_POINTER_V1_INTERFACE: WlInterface = WlInterface {
+    name: b"zwp_relative_pointer_v1\0".as_ptr(),
+    version: 1,
+    method_count: 1,
+    methods: ZWP_RELATIVE_POINTER_V1_METHODS.as_ptr(),
+    event_count: 1,
+    events: ZWP_RELATIVE_POINTER_V1_EVENTS.as_ptr(),
+};
+
+static ZWP_GET_RELATIVE_POINTER_TYPES: SyncIface2 =
+    SyncIface2([&ZWP_RELATIVE_POINTER_V1_INTERFACE as *const WlInterface, ptr::null()]);
+
+static ZWP_RELATIVE_POINTER_MANAGER_V1_METHODS: [WlMessage; 2] = [
+    WlMessage {
+        name: b"destroy\0".as_ptr(),
+        signature: b"\0".as_ptr(),
+        types: NULL_TYPES8.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"get_relative_pointer\0".as_ptr(),
+        signature: b"no\0".as_ptr(),
+        types: ZWP_GET_RELATIVE_POINTER_TYPES.0.as_ptr(),
+    },
+];
+
+static ZWP_RELATIVE_POINTER_MANAGER_V1_INTERFACE: WlInterface = WlInterface {
+    name: b"zwp_relative_pointer_manager_v1\0".as_ptr(),
+    version: 1,
+    method_count: 2,
+    methods: ZWP_RELATIVE_POINTER_MANAGER_V1_METHODS.as_ptr(),
+    event_count: 0,
+    events: ptr::null(),
+};
+
+// ---- pointer-constraints-unstable-v1 ----------------------------------------
+
+static ZWP_LOCKED_POINTER_V1_METHODS: [WlMessage; 3] = [
+    WlMessage {
+        name: b"destroy\0".as_ptr(),
+        signature: b"\0".as_ptr(),
+        types: NULL_TYPES8.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"set_cursor_position_hint\0".as_ptr(),
+        signature: b"ff\0".as_ptr(),
+        types: NULL_TYPES8.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"set_region\0".as_ptr(),
+        signature: b"?o\0".as_ptr(),
+        types: NULL_TYPES8.0.as_ptr(),
+    },
+];
+
+static ZWP_LOCKED_POINTER_V1_EVENTS: [WlMessage; 2] = [
+    WlMessage {
+        name: b"locked\0".as_ptr(),
+        signature: b"\0".as_ptr(),
+        types: NULL_TYPES8.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"unlocked\0".as_ptr(),
+        signature: b"\0".as_ptr(),
+        types: NULL_TYPES8.0.as_ptr(),
+    },
+];
+
+static ZWP_LOCKED_POINTER_V1_INTERFACE: WlInterface = WlInterface {
+    name: b"zwp_locked_pointer_v1\0".as_ptr(),
+    version: 1,
+    method_count: 3,
+    methods: ZWP_LOCKED_POINTER_V1_METHODS.as_ptr(),
+    event_count: 2,
+    events: ZWP_LOCKED_POINTER_V1_EVENTS.as_ptr(),
+};
+
+static ZWP_CONFINED_POINTER_V1_METHODS: [WlMessage; 2] = [
+    WlMessage {
+        name: b"destroy\0".as_ptr(),
+        signature: b"\0".as_ptr(),
+        types: NULL_TYPES8.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"set_region\0".as_ptr(),
+        signature: b"?o\0".as_ptr(),
+        types: NULL_TYPES8.0.as_ptr(),
+    },
+];
+
+static ZWP_CONFINED_POINTER_V1_EVENTS: [WlMessage; 2] = [
+    WlMessage {
+        name: b"confined\0".as_ptr(),
+        signature: b"\0".as_ptr(),
+        types: NULL_TYPES8.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"unconfined\0".as_ptr(),
+        signature: b"\0".as_ptr(),
+        types: NULL_TYPES8.0.as_ptr(),
+    },
+];
+
+static ZWP_CONFINED_POINTER_V1_INTERFACE: WlInterface = WlInterface {
+    name: b"zwp_confined_pointer_v1\0".as_ptr(),
+    version: 1,
+    method_count: 2,
+    methods: ZWP_CONFINED_POINTER_V1_METHODS.as_ptr(),
+    event_count: 2,
+    events: ZWP_CONFINED_POINTER_V1_EVENTS.as_ptr(),
+};
+
+static ZWP_LOCK_POINTER_TYPES: SyncIface8 = SyncIface8([
+    &ZWP_LOCKED_POINTER_V1_INTERFACE as *const WlInterface,
+    ptr::null(),
+    ptr::null(),
+    ptr::null(),
+    ptr::null(),
+    ptr::null(),
+    ptr::null(),
+    ptr::null(),
+]);
+
+static ZWP_CONFINE_POINTER_TYPES: SyncIface8 = SyncIface8([
+    &ZWP_CONFINED_POINTER_V1_INTERFACE as *const WlInterface,
+    ptr::null(),
+    ptr::null(),
+    ptr::null(),
+    ptr::null(),
+    ptr::null(),
+    ptr::null(),
+    ptr::null(),
+]);
+
+static ZWP_POINTER_CONSTRAINTS_V1_METHODS: [WlMessage; 3] = [
+    WlMessage {
+        name: b"destroy\0".as_ptr(),
+        signature: b"\0".as_ptr(),
+        types: NULL_TYPES8.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"lock_pointer\0".as_ptr(),
+        signature: b"noo?ou\0".as_ptr(),
+        types: ZWP_LOCK_POINTER_TYPES.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"confine_pointer\0".as_ptr(),
+        signature: b"noo?ou\0".as_ptr(),
+        types: ZWP_CONFINE_POINTER_TYPES.0.as_ptr(),
+    },
+];
+
+static ZWP_POINTER_CONSTRAINTS_V1_INTERFACE: WlInterface = WlInterface {
+    name: b"zwp_pointer_constraints_v1\0".as_ptr(),
+    version: 1,
+    method_count: 3,
+    methods: ZWP_POINTER_CONSTRAINTS_V1_METHODS.as_ptr(),
+    event_count: 0,
+    events: ptr::null(),
+};
+
+/// zwp_pointer_constraints_v1.lifetime.persistent: the lock survives focus changes.
+const ZWP_CONSTRAINT_LIFETIME_PERSISTENT: u64 = 2;
+
 struct WaylandState {
     compositor: *mut u8,
     xdg_wm_base: *mut u8,
@@ -384,7 +605,451 @@ struct WaylandState {
     pending_resize: Option<(u32, u32)>,
     close_requested: bool,
     configured: bool,
+    // ---- input ----
+    marshal_ctor: FnWlMarshalArrayCtor,
+    add_listener: FnWlAddListener,
+    proxy_destroy: FnWlProxyDestroy,
+    seat_iface: *const WlInterface,
+    pointer_iface: *const WlInterface,
+    keyboard_iface: *const WlInterface,
+    shm_iface: *const WlInterface,
+    seat: *mut u8,
+    pointer: *mut u8,
+    keyboard: *mut u8,
+    shm: *mut u8,
+    relative_manager: *mut u8,
+    constraints: *mut u8,
+    relative_pointer: *mut u8,
+    locked_pointer: *mut u8,
+    /// The window's wl_surface (pointer locks are tied to it).
+    surface: *mut u8,
+    pointer_serial: u32,
+    pointer_inside: bool,
+    last_pos: Option<(f64, f64)>,
+    want_grab: bool,
+    mods: u32,
+    /// Input events produced by the listeners, drained by `poll_events`.
+    events: Vec<Event>,
+    // ---- cursor ----
+    cursor_visible: bool,
+    cursor_name: &'static [u8],
+    cursor_lib: *mut u8,
+    cursor_theme: *mut u8,
+    cursor_surface: *mut u8,
+    cursor_get: Option<FnWlCursorThemeGetCursor>,
+    cursor_get_buffer: Option<FnWlCursorImageGetBuffer>,
+    cursor_theme_destroy: Option<FnWlCursorThemeDestroy>,
+    // ---- event pump ----
+    display_fd: i32,
+    prepare_read: Option<FnWlDisplayFd>,
+    read_events: Option<FnWlDisplayFd>,
+    cancel_read: Option<extern "C" fn(*mut u8)>,
 }
+
+fn fixed_to_f64(v: i32) -> f64 {
+    (v as f64) / 256.0
+}
+
+/// Physical (evdev) key code to `KeyCode`; positions follow the US QWERTY layout.
+fn map_evdev_key(code: u32) -> KeyCode {
+    match code {
+        1 => KeyCode::Escape,
+        2 => KeyCode::Digit1,
+        3 => KeyCode::Digit2,
+        4 => KeyCode::Digit3,
+        5 => KeyCode::Digit4,
+        6 => KeyCode::Digit5,
+        7 => KeyCode::Digit6,
+        8 => KeyCode::Digit7,
+        9 => KeyCode::Digit8,
+        10 => KeyCode::Digit9,
+        11 => KeyCode::Digit0,
+        14 => KeyCode::Backspace,
+        15 => KeyCode::Tab,
+        16 => KeyCode::KeyQ,
+        17 => KeyCode::KeyW,
+        18 => KeyCode::KeyE,
+        19 => KeyCode::KeyR,
+        20 => KeyCode::KeyT,
+        21 => KeyCode::KeyY,
+        22 => KeyCode::KeyU,
+        23 => KeyCode::KeyI,
+        24 => KeyCode::KeyO,
+        25 => KeyCode::KeyP,
+        28 => KeyCode::Enter,
+        30 => KeyCode::KeyA,
+        31 => KeyCode::KeyS,
+        32 => KeyCode::KeyD,
+        33 => KeyCode::KeyF,
+        34 => KeyCode::KeyG,
+        35 => KeyCode::KeyH,
+        36 => KeyCode::KeyJ,
+        37 => KeyCode::KeyK,
+        38 => KeyCode::KeyL,
+        44 => KeyCode::KeyZ,
+        45 => KeyCode::KeyX,
+        46 => KeyCode::KeyC,
+        47 => KeyCode::KeyV,
+        48 => KeyCode::KeyB,
+        49 => KeyCode::KeyN,
+        50 => KeyCode::KeyM,
+        57 => KeyCode::Space,
+        103 => KeyCode::ArrowUp,
+        105 => KeyCode::ArrowLeft,
+        106 => KeyCode::ArrowRight,
+        108 => KeyCode::ArrowDown,
+        other => KeyCode::Unknown(other),
+    }
+}
+
+/// Cursor theme name for a `CursorIcon` (X cursor font names, present in every theme).
+fn cursor_icon_name(icon: CursorIcon) -> &'static [u8] {
+    match icon {
+        CursorIcon::Default => b"left_ptr\0",
+        CursorIcon::Pointer => b"hand2\0",
+        CursorIcon::Text => b"xterm\0",
+        CursorIcon::ResizeH => b"sb_h_double_arrow\0",
+        CursorIcon::ResizeV => b"sb_v_double_arrow\0",
+        CursorIcon::ResizeNwSe => b"bottom_right_corner\0",
+        CursorIcon::Grab | CursorIcon::Grabbing => b"fleur\0",
+    }
+}
+
+/// Shows the themed cursor (or hides it) for the pointer currently over the window.
+unsafe fn wl_apply_cursor(st: &mut WaylandState) {
+    if st.pointer.is_null() || !st.pointer_inside {
+        return;
+    }
+    if !st.cursor_visible {
+        // wl_pointer::set_cursor(serial, NULL, 0, 0) hides the cursor
+        let mut args: [u64; 4] = [st.pointer_serial as u64, 0, 0, 0];
+        (st.marshal_array)(st.pointer, 0, args.as_mut_ptr());
+        return;
+    }
+    let (Some(get_cursor), Some(get_buffer)) = (st.cursor_get, st.cursor_get_buffer) else {
+        return;
+    };
+    if st.cursor_theme.is_null() || st.cursor_surface.is_null() {
+        return;
+    }
+    let mut cursor = get_cursor(st.cursor_theme, st.cursor_name.as_ptr());
+    if cursor.is_null() {
+        cursor = get_cursor(st.cursor_theme, b"left_ptr\0".as_ptr());
+    }
+    if cursor.is_null() || (*cursor).image_count == 0 {
+        return;
+    }
+    let image = *(*cursor).images;
+    let buffer = get_buffer(image);
+    if buffer.is_null() {
+        return;
+    }
+    let surf = st.cursor_surface;
+    let mut attach: [u64; 3] = [buffer as usize as u64, 0, 0];
+    (st.marshal_array)(surf, 1, attach.as_mut_ptr()); // wl_surface::attach
+    let mut damage: [u64; 4] = [0, 0, (*image).width as u64, (*image).height as u64];
+    (st.marshal_array)(surf, 2, damage.as_mut_ptr()); // wl_surface::damage
+    (st.marshal_array)(surf, 6, ptr::null_mut()); // wl_surface::commit
+    let mut args: [u64; 4] = [
+        st.pointer_serial as u64,
+        surf as usize as u64,
+        (*image).hotspot_x as u64,
+        (*image).hotspot_y as u64,
+    ];
+    (st.marshal_array)(st.pointer, 0, args.as_mut_ptr()); // wl_pointer::set_cursor
+}
+
+/// Locks the pointer and listens for relative motion while a grab is wanted, and releases
+/// the lock otherwise. Needs zwp_pointer_constraints_v1 and zwp_relative_pointer_manager_v1;
+/// without them the grab degrades to ordinary (bounded) pointer motion.
+unsafe fn wl_apply_grab(st: &mut WaylandState) {
+    let data = st as *mut WaylandState as *mut u8;
+    if st.want_grab {
+        if st.pointer.is_null()
+            || st.surface.is_null()
+            || st.constraints.is_null()
+            || st.relative_manager.is_null()
+        {
+            return;
+        }
+        if st.relative_pointer.is_null() {
+            let mut args: [u64; 2] = [0, st.pointer as usize as u64];
+            st.relative_pointer = (st.marshal_ctor)(
+                st.relative_manager,
+                1, // get_relative_pointer
+                args.as_mut_ptr(),
+                &ZWP_RELATIVE_POINTER_V1_INTERFACE as *const WlInterface,
+            );
+            if !st.relative_pointer.is_null() {
+                let _ = (st.add_listener)(st.relative_pointer, RELATIVE_POINTER_LISTENER.0.as_ptr(), data);
+            }
+        }
+        if st.locked_pointer.is_null() {
+            let mut args: [u64; 5] = [
+                0,
+                st.surface as usize as u64,
+                st.pointer as usize as u64,
+                0, // no region: lock anywhere on the surface
+                ZWP_CONSTRAINT_LIFETIME_PERSISTENT,
+            ];
+            st.locked_pointer = (st.marshal_ctor)(
+                st.constraints,
+                1, // lock_pointer
+                args.as_mut_ptr(),
+                &ZWP_LOCKED_POINTER_V1_INTERFACE as *const WlInterface,
+            );
+            if !st.locked_pointer.is_null() {
+                let _ = (st.add_listener)(st.locked_pointer, LOCKED_POINTER_LISTENER.0.as_ptr(), data);
+            }
+        }
+    } else if !st.locked_pointer.is_null() {
+        (st.marshal_array)(st.locked_pointer, 0, ptr::null_mut()); // destroy
+        (st.proxy_destroy)(st.locked_pointer);
+        st.locked_pointer = ptr::null_mut();
+    }
+}
+
+fn wl_modifiers(mods: u32) -> Modifiers {
+    // standard xkb modifier indices: Shift, Lock, Control, Mod1 (Alt), ..., Mod4 (Super)
+    Modifiers {
+        shift: mods & 1 != 0,
+        ctrl: mods & 4 != 0,
+        alt: mods & 8 != 0,
+        meta: mods & 64 != 0,
+    }
+}
+
+static SEAT_LISTENER: SyncFn1 = SyncFn1([wl_seat_capabilities as *const u8]);
+static POINTER_LISTENER: SyncFn5 = SyncFn5([
+    wl_pointer_enter as *const u8,
+    wl_pointer_leave as *const u8,
+    wl_pointer_motion as *const u8,
+    wl_pointer_button as *const u8,
+    wl_pointer_axis as *const u8,
+]);
+static KEYBOARD_LISTENER: SyncFn5 = SyncFn5([
+    wl_keyboard_keymap as *const u8,
+    wl_keyboard_enter as *const u8,
+    wl_keyboard_leave as *const u8,
+    wl_keyboard_key as *const u8,
+    wl_keyboard_modifiers as *const u8,
+]);
+static RELATIVE_POINTER_LISTENER: SyncFn1 = SyncFn1([zwp_relative_pointer_motion as *const u8]);
+static LOCKED_POINTER_LISTENER: SyncFn2 = SyncFn2([
+    zwp_locked_pointer_locked as *const u8,
+    zwp_locked_pointer_unlocked as *const u8,
+]);
+
+unsafe fn wl_state<'a>(data: *mut u8) -> &'a mut WaylandState {
+    &mut *(data as *mut WaylandState)
+}
+
+extern "C" fn wl_seat_capabilities(data: *mut u8, seat: *mut u8, caps: u32) {
+    if data.is_null() {
+        return;
+    }
+    unsafe {
+        let st = wl_state(data);
+        if caps & 1 != 0 && st.pointer.is_null() && !st.pointer_iface.is_null() {
+            let mut args: [u64; 1] = [0];
+            st.pointer = (st.marshal_ctor)(seat, 0, args.as_mut_ptr(), st.pointer_iface);
+            if !st.pointer.is_null() {
+                let _ = (st.add_listener)(st.pointer, POINTER_LISTENER.0.as_ptr(), data);
+                wl_apply_grab(st);
+            }
+        }
+        if caps & 2 != 0 && st.keyboard.is_null() && !st.keyboard_iface.is_null() {
+            let mut args: [u64; 1] = [0];
+            st.keyboard = (st.marshal_ctor)(seat, 1, args.as_mut_ptr(), st.keyboard_iface);
+            if !st.keyboard.is_null() {
+                let _ = (st.add_listener)(st.keyboard, KEYBOARD_LISTENER.0.as_ptr(), data);
+            }
+        }
+    }
+}
+
+extern "C" fn wl_pointer_enter(data: *mut u8, _p: *mut u8, serial: u32, _surface: *mut u8, sx: i32, sy: i32) {
+    if data.is_null() {
+        return;
+    }
+    unsafe {
+        let st = wl_state(data);
+        st.pointer_serial = serial;
+        st.pointer_inside = true;
+        let (x, y) = (fixed_to_f64(sx), fixed_to_f64(sy));
+        st.last_pos = Some((x, y));
+        st.events.push(Event::CursorMoved { x, y });
+        wl_apply_cursor(st);
+    }
+}
+
+extern "C" fn wl_pointer_leave(data: *mut u8, _p: *mut u8, _serial: u32, _surface: *mut u8) {
+    if data.is_null() {
+        return;
+    }
+    unsafe {
+        let st = wl_state(data);
+        st.pointer_inside = false;
+        st.last_pos = None;
+    }
+}
+
+extern "C" fn wl_pointer_motion(data: *mut u8, _p: *mut u8, _time: u32, sx: i32, sy: i32) {
+    if data.is_null() {
+        return;
+    }
+    unsafe {
+        let st = wl_state(data);
+        let (x, y) = (fixed_to_f64(sx), fixed_to_f64(sy));
+        st.events.push(Event::CursorMoved { x, y });
+        // while the pointer is locked, motion comes from the relative pointer instead
+        if st.locked_pointer.is_null() {
+            if let Some((lx, ly)) = st.last_pos {
+                let (dx, dy) = (x - lx, y - ly);
+                if dx != 0.0 || dy != 0.0 {
+                    st.events.push(Event::MouseMotion { dx, dy });
+                }
+            }
+        }
+        st.last_pos = Some((x, y));
+    }
+}
+
+extern "C" fn wl_pointer_button(data: *mut u8, _p: *mut u8, _serial: u32, _time: u32, button: u32, state: u32) {
+    if data.is_null() {
+        return;
+    }
+    unsafe {
+        let st = wl_state(data);
+        let button = match button {
+            0x110 => MouseButton::Left,   // BTN_LEFT
+            0x111 => MouseButton::Right,  // BTN_RIGHT
+            0x112 => MouseButton::Middle, // BTN_MIDDLE
+            other => MouseButton::Other(other as u16),
+        };
+        let state = if state == 1 {
+            ElementState::Pressed
+        } else {
+            ElementState::Released
+        };
+        st.events.push(Event::MouseInput { button, state });
+    }
+}
+
+extern "C" fn wl_pointer_axis(data: *mut u8, _p: *mut u8, _time: u32, axis: u32, value: i32) {
+    if data.is_null() {
+        return;
+    }
+    unsafe {
+        let st = wl_state(data);
+        // one wheel notch is ~10 units; positive values scroll down / right
+        let v = -fixed_to_f64(value) / 10.0;
+        if axis == 0 {
+            st.events.push(Event::MouseWheel {
+                delta_x: 0.0,
+                delta_y: v,
+            });
+        } else {
+            st.events.push(Event::MouseWheel {
+                delta_x: v,
+                delta_y: 0.0,
+            });
+        }
+    }
+}
+
+extern "C" fn wl_keyboard_keymap(_data: *mut u8, _k: *mut u8, _format: u32, fd: i32, _size: u32) {
+    // keys are mapped from their evdev codes, the xkb keymap is not needed
+    if fd >= 0 {
+        unsafe {
+            let _ = close(fd);
+        }
+    }
+}
+
+extern "C" fn wl_keyboard_enter(data: *mut u8, _k: *mut u8, _serial: u32, _surface: *mut u8, _keys: *mut u8) {
+    if data.is_null() {
+        return;
+    }
+    unsafe {
+        wl_state(data).events.push(Event::Focused(true));
+    }
+}
+
+extern "C" fn wl_keyboard_leave(data: *mut u8, _k: *mut u8, _serial: u32, _surface: *mut u8) {
+    if data.is_null() {
+        return;
+    }
+    unsafe {
+        let st = wl_state(data);
+        st.mods = 0;
+        st.events.push(Event::Focused(false));
+    }
+}
+
+extern "C" fn wl_keyboard_key(data: *mut u8, _k: *mut u8, _serial: u32, _time: u32, key: u32, state: u32) {
+    if data.is_null() {
+        return;
+    }
+    unsafe {
+        let st = wl_state(data);
+        let modifiers = wl_modifiers(st.mods);
+        st.events.push(Event::KeyboardInput {
+            key: map_evdev_key(key),
+            state: if state == 1 {
+                ElementState::Pressed
+            } else {
+                ElementState::Released
+            },
+            modifiers,
+        });
+    }
+}
+
+extern "C" fn wl_keyboard_modifiers(
+    data: *mut u8,
+    _k: *mut u8,
+    _serial: u32,
+    depressed: u32,
+    latched: u32,
+    _locked: u32,
+    _group: u32,
+) {
+    if data.is_null() {
+        return;
+    }
+    unsafe {
+        wl_state(data).mods = depressed | latched;
+    }
+}
+
+extern "C" fn zwp_relative_pointer_motion(
+    data: *mut u8,
+    _rp: *mut u8,
+    _utime_hi: u32,
+    _utime_lo: u32,
+    _dx: i32,
+    _dy: i32,
+    dx_unaccel: i32,
+    dy_unaccel: i32,
+) {
+    if data.is_null() {
+        return;
+    }
+    unsafe {
+        let st = wl_state(data);
+        if !st.locked_pointer.is_null() {
+            let (dx, dy) = (fixed_to_f64(dx_unaccel), fixed_to_f64(dy_unaccel));
+            if dx != 0.0 || dy != 0.0 {
+                st.events.push(Event::MouseMotion { dx, dy });
+            }
+        }
+    }
+}
+
+extern "C" fn zwp_locked_pointer_locked(_data: *mut u8, _lp: *mut u8) {}
+
+extern "C" fn zwp_locked_pointer_unlocked(_data: *mut u8, _lp: *mut u8) {}
 
 extern "C" fn wl_registry_global(
     data: *mut u8,
@@ -408,6 +1073,34 @@ extern "C" fn wl_registry_global(
                 args.as_mut_ptr(),
                 st.compositor_iface,
                 ver,
+            );
+        } else if iname == "wl_seat" && st.seat.is_null() && !st.seat_iface.is_null() {
+            // version 1: wl_pointer / wl_keyboard with the core v1 event sets
+            let mut args: [u64; 4] = [name as u64, iface as usize as u64, 1, 0];
+            st.seat = (st.marshal_ctor_ver)(registry, 0, args.as_mut_ptr(), st.seat_iface, 1);
+            if !st.seat.is_null() {
+                let _ = (st.add_listener)(st.seat, SEAT_LISTENER.0.as_ptr(), data);
+            }
+        } else if iname == "wl_shm" && st.shm.is_null() && !st.shm_iface.is_null() {
+            let mut args: [u64; 4] = [name as u64, iface as usize as u64, 1, 0];
+            st.shm = (st.marshal_ctor_ver)(registry, 0, args.as_mut_ptr(), st.shm_iface, 1);
+        } else if iname == "zwp_relative_pointer_manager_v1" {
+            let mut args: [u64; 4] = [name as u64, iface as usize as u64, 1, 0];
+            st.relative_manager = (st.marshal_ctor_ver)(
+                registry,
+                0,
+                args.as_mut_ptr(),
+                &ZWP_RELATIVE_POINTER_MANAGER_V1_INTERFACE as *const WlInterface,
+                1,
+            );
+        } else if iname == "zwp_pointer_constraints_v1" {
+            let mut args: [u64; 4] = [name as u64, iface as usize as u64, 1, 0];
+            st.constraints = (st.marshal_ctor_ver)(
+                registry,
+                0,
+                args.as_mut_ptr(),
+                &ZWP_POINTER_CONSTRAINTS_V1_INTERFACE as *const WlInterface,
+                1,
             );
         } else if iname == "xdg_wm_base" {
             let ver = 1u32;
@@ -529,6 +1222,11 @@ fn map_x11_keysym(ks: u64, raw_code: u32) -> KeyCode {
 
 type FnXGrabPointer = extern "C" fn(*mut u8, u64, i32, u32, i32, i32, u64, u64, u64) -> i32;
 type FnXUngrabPointer = extern "C" fn(*mut u8, u64) -> i32;
+/// XWarpPointer(display, src_w, dest_w, src_x, src_y, src_width, src_height, dest_x, dest_y)
+type FnXWarpPointer = extern "C" fn(*mut u8, u64, u64, i32, i32, u32, u32, i32, i32) -> i32;
+type FnXFixesCursor = extern "C" fn(*mut u8, u64);
+type FnXCreateFontCursor = extern "C" fn(*mut u8, u32) -> u64;
+type FnXDefineCursor = extern "C" fn(*mut u8, u64, u64) -> i32;
 
 enum LinuxBackend {
     X11 {
@@ -543,6 +1241,12 @@ enum LinuxBackend {
         lookup_keysym: Option<FnXLookupKeysym>,
         grab_pointer: Option<FnXGrabPointer>,
         ungrab_pointer: Option<FnXUngrabPointer>,
+        warp_pointer: Option<FnXWarpPointer>,
+        /// XFixesHideCursor / XFixesShowCursor (libXfixes, optional)
+        hide_cursor: Option<FnXFixesCursor>,
+        show_cursor: Option<FnXFixesCursor>,
+        create_font_cursor: Option<FnXCreateFontCursor>,
+        define_cursor: Option<FnXDefineCursor>,
         destroy_window: FnXDestroyWindow,
         close_display: FnXCloseDisplay,
     },
@@ -599,6 +1303,14 @@ unsafe fn try_open_wayland(attrs: &WindowAttributes) -> Option<LinuxBackend> {
     let reg_iface = dlsym(lib, b"wl_registry_interface\0".as_ptr()) as *const WlInterface;
     let comp_iface = dlsym(lib, b"wl_compositor_interface\0".as_ptr()) as *const WlInterface;
     let surf_iface = dlsym(lib, b"wl_surface_interface\0".as_ptr()) as *const WlInterface;
+    let seat_iface = dlsym(lib, b"wl_seat_interface\0".as_ptr()) as *const WlInterface;
+    let pointer_iface = dlsym(lib, b"wl_pointer_interface\0".as_ptr()) as *const WlInterface;
+    let keyboard_iface = dlsym(lib, b"wl_keyboard_interface\0".as_ptr()) as *const WlInterface;
+    let shm_iface = dlsym(lib, b"wl_shm_interface\0".as_ptr()) as *const WlInterface;
+    let get_fd_p = dlsym(lib, b"wl_display_get_fd\0".as_ptr());
+    let prep_p = dlsym(lib, b"wl_display_prepare_read\0".as_ptr());
+    let read_p = dlsym(lib, b"wl_display_read_events\0".as_ptr());
+    let cancel_p = dlsym(lib, b"wl_display_cancel_read\0".as_ptr());
 
     if conn_p.is_null()
         || rt_p.is_null()
@@ -626,7 +1338,7 @@ unsafe fn try_open_wayland(attrs: &WindowAttributes) -> Option<LinuxBackend> {
     let marshal_ctor: extern "C" fn(*mut u8, u32, *mut u64, *const WlInterface) -> *mut u8 =
         transmute(mac_p);
     let marshal_ctor_ver: FnWlMarshalArrayCtorVer = transmute(macv_p);
-    let add_listener: extern "C" fn(*mut u8, *const *const u8, *mut u8) -> i32 = transmute(add_l_p);
+    let add_listener: FnWlAddListener = transmute(add_l_p);
     let proxy_destroy: FnWlProxyDestroy = transmute(dest_p);
 
     let display = connect(ptr::null());
@@ -644,6 +1356,45 @@ unsafe fn try_open_wayland(attrs: &WindowAttributes) -> Option<LinuxBackend> {
         pending_resize: None,
         close_requested: false,
         configured: false,
+        marshal_ctor,
+        add_listener,
+        proxy_destroy,
+        seat_iface,
+        pointer_iface,
+        keyboard_iface,
+        shm_iface,
+        seat: ptr::null_mut(),
+        pointer: ptr::null_mut(),
+        keyboard: ptr::null_mut(),
+        shm: ptr::null_mut(),
+        relative_manager: ptr::null_mut(),
+        constraints: ptr::null_mut(),
+        relative_pointer: ptr::null_mut(),
+        locked_pointer: ptr::null_mut(),
+        surface: ptr::null_mut(),
+        pointer_serial: 0,
+        pointer_inside: false,
+        last_pos: None,
+        want_grab: false,
+        mods: 0,
+        events: Vec::new(),
+        cursor_visible: true,
+        cursor_name: b"left_ptr\0",
+        cursor_lib: ptr::null_mut(),
+        cursor_theme: ptr::null_mut(),
+        cursor_surface: ptr::null_mut(),
+        cursor_get: None,
+        cursor_get_buffer: None,
+        cursor_theme_destroy: None,
+        display_fd: if get_fd_p.is_null() {
+            -1
+        } else {
+            let get_fd: FnWlDisplayFd = transmute(get_fd_p);
+            get_fd(display)
+        },
+        prepare_read: if prep_p.is_null() { None } else { Some(transmute(prep_p)) },
+        read_events: if read_p.is_null() { None } else { Some(transmute(read_p)) },
+        cancel_read: if cancel_p.is_null() { None } else { Some(transmute(cancel_p)) },
     }));
 
     // wl_display::get_registry (opcode 1)
@@ -672,7 +1423,12 @@ unsafe fn try_open_wayland(attrs: &WindowAttributes) -> Option<LinuxBackend> {
         // wl_compositor::create_surface (opcode 0)
         let mut s_args: [u64; 1] = [0];
         surface = marshal_ctor(comp, 0, s_args.as_mut_ptr(), surf_iface);
+        (*state).surface = surface;
+        // a second surface carries the cursor image
+        let mut c_args: [u64; 1] = [0];
+        (*state).cursor_surface = marshal_ctor(comp, 0, c_args.as_mut_ptr(), surf_iface);
     }
+    wl_load_cursor_theme(&mut *state);
     if !surface.is_null() && !wm_base.is_null() {
         // xdg_wm_base::get_xdg_surface (opcode 2)
         let mut xs_args: [u64; 2] = [0, surface as usize as u64];
@@ -726,6 +1482,50 @@ unsafe fn try_open_wayland(attrs: &WindowAttributes) -> Option<LinuxBackend> {
         flush,
         disconnect,
     })
+}
+
+/// Loads the user's cursor theme through libwayland-cursor (optional: without it the
+/// compositor's default cursor is left in place, and hiding still works).
+#[cfg(feature = "wayland")]
+unsafe fn wl_load_cursor_theme(st: &mut WaylandState) {
+    if st.shm.is_null() {
+        return;
+    }
+    let lib = dlopen(b"libwayland-cursor.so.0\0".as_ptr(), 2);
+    if lib.is_null() {
+        return;
+    }
+    let load_p = dlsym(lib, b"wl_cursor_theme_load\0".as_ptr());
+    let get_p = dlsym(lib, b"wl_cursor_theme_get_cursor\0".as_ptr());
+    let buf_p = dlsym(lib, b"wl_cursor_image_get_buffer\0".as_ptr());
+    let destroy_p = dlsym(lib, b"wl_cursor_theme_destroy\0".as_ptr());
+    if load_p.is_null() || get_p.is_null() || buf_p.is_null() || destroy_p.is_null() {
+        let _ = dlclose(lib);
+        return;
+    }
+    let load: FnWlCursorThemeLoad = transmute(load_p);
+    let size = std::env::var("XCURSOR_SIZE")
+        .ok()
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(24);
+    let theme_name = std::env::var("XCURSOR_THEME")
+        .ok()
+        .and_then(|v| CString::new(v).ok());
+    let name_ptr = match theme_name {
+        Some(ref n) => n.as_ptr() as *const u8,
+        None => ptr::null(),
+    };
+    let theme = load(name_ptr, size, st.shm);
+    if theme.is_null() {
+        let _ = dlclose(lib);
+        return;
+    }
+    st.cursor_lib = lib;
+    st.cursor_theme = theme;
+    st.cursor_get = Some(transmute(get_p));
+    st.cursor_get_buffer = Some(transmute(buf_p));
+    st.cursor_theme_destroy = Some(transmute(destroy_p));
 }
 
 #[cfg(not(feature = "wayland"))]
@@ -786,6 +1586,18 @@ impl PlatformWindow {
             let keysym_p = dlsym(lib, b"XLookupKeysym\0".as_ptr());
             let grab_p = dlsym(lib, b"XGrabPointer\0".as_ptr());
             let ungrab_p = dlsym(lib, b"XUngrabPointer\0".as_ptr());
+            let warp_p = dlsym(lib, b"XWarpPointer\0".as_ptr());
+            let font_cursor_p = dlsym(lib, b"XCreateFontCursor\0".as_ptr());
+            let define_cursor_p = dlsym(lib, b"XDefineCursor\0".as_ptr());
+            let xfixes = dlopen(b"libXfixes.so.3\0".as_ptr(), 2);
+            let (hide_p, show_p) = if xfixes.is_null() {
+                (ptr::null_mut(), ptr::null_mut())
+            } else {
+                (
+                    dlsym(xfixes, b"XFixesHideCursor\0".as_ptr()),
+                    dlsym(xfixes, b"XFixesShowCursor\0".as_ptr()),
+                )
+            };
             let dest_p = dlsym(lib, b"XDestroyWindow\0".as_ptr());
             let close_p = dlsym(lib, b"XCloseDisplay\0".as_ptr());
             let intern_p = dlsym(lib, b"XInternAtom\0".as_ptr());
@@ -844,6 +1656,31 @@ impl PlatformWindow {
                 None
             } else {
                 Some(transmute(ungrab_p))
+            };
+            let warp_pointer: Option<FnXWarpPointer> = if warp_p.is_null() {
+                None
+            } else {
+                Some(transmute(warp_p))
+            };
+            let hide_cursor: Option<FnXFixesCursor> = if hide_p.is_null() {
+                None
+            } else {
+                Some(transmute(hide_p))
+            };
+            let show_cursor: Option<FnXFixesCursor> = if show_p.is_null() {
+                None
+            } else {
+                Some(transmute(show_p))
+            };
+            let create_font_cursor: Option<FnXCreateFontCursor> = if font_cursor_p.is_null() {
+                None
+            } else {
+                Some(transmute(font_cursor_p))
+            };
+            let define_cursor: Option<FnXDefineCursor> = if define_cursor_p.is_null() {
+                None
+            } else {
+                Some(transmute(define_cursor_p))
             };
             let destroy_window: FnXDestroyWindow = transmute(dest_p);
             let close_display: FnXCloseDisplay = transmute(close_p);
@@ -921,6 +1758,11 @@ impl PlatformWindow {
                     lookup_keysym,
                     grab_pointer,
                     ungrab_pointer,
+                    warp_pointer,
+                    hide_cursor,
+                    show_cursor,
+                    create_font_cursor,
+                    define_cursor,
                     destroy_window,
                     close_display,
                 },
@@ -1007,12 +1849,98 @@ impl PlatformWindow {
 
     pub(crate) fn set_cursor_visible(&mut self, visible: bool) {
         self.cursor_visible = visible;
+        match &self.backend {
+            LinuxBackend::Wayland {
+                display,
+                state,
+                flush,
+                ..
+            } => unsafe {
+                let st = &mut **state;
+                st.cursor_visible = visible;
+                wl_apply_cursor(st);
+                let _ = flush(*display);
+            },
+            LinuxBackend::X11 {
+                display,
+                window,
+                hide_cursor,
+                show_cursor,
+                flush,
+                ..
+            } => {
+                let f = if visible { *show_cursor } else { *hide_cursor };
+                if let Some(f) = f {
+                    f(*display, *window);
+                    flush(*display);
+                }
+            }
+        }
     }
 
-    pub(crate) fn set_cursor_icon(&mut self, _icon: CursorIcon) {}
+    pub(crate) fn set_cursor_icon(&mut self, icon: CursorIcon) {
+        match &self.backend {
+            LinuxBackend::Wayland {
+                display,
+                state,
+                flush,
+                ..
+            } => unsafe {
+                let st = &mut **state;
+                st.cursor_name = cursor_icon_name(icon);
+                wl_apply_cursor(st);
+                let _ = flush(*display);
+            },
+            LinuxBackend::X11 {
+                display,
+                window,
+                create_font_cursor,
+                define_cursor,
+                flush,
+                ..
+            } => {
+                if let (Some(create), Some(define)) = (*create_font_cursor, *define_cursor) {
+                    // X cursor font shapes (X11/cursorfont.h)
+                    let shape: u32 = match icon {
+                        CursorIcon::Default => 68,                     // XC_left_ptr
+                        CursorIcon::Pointer => 60,                     // XC_hand2
+                        CursorIcon::Text => 152,                       // XC_xterm
+                        CursorIcon::ResizeH => 108,                    // XC_sb_h_double_arrow
+                        CursorIcon::ResizeV => 116,                    // XC_sb_v_double_arrow
+                        CursorIcon::ResizeNwSe => 14,                  // XC_bottom_right_corner
+                        CursorIcon::Grab | CursorIcon::Grabbing => 52, // XC_fleur
+                    };
+                    let cursor = create(*display, shape);
+                    if cursor != 0 {
+                        define(*display, *window, cursor);
+                        flush(*display);
+                    }
+                }
+            }
+        }
+    }
 
+    /// Grabbing keeps `Event::MouseMotion` reporting movement in every direction (FPS-style
+    /// camera controls) instead of stopping at the window edge. On Wayland the pointer is
+    /// locked (pointer-constraints) and motion comes from relative-pointer events; on X11 the
+    /// pointer is confined to the window and warped back to its centre after every move.
     pub(crate) fn set_cursor_grab(&mut self, grabbed: bool) {
         self.cursor_grabbed = grabbed;
+        self.last_cursor = None;
+        if let LinuxBackend::Wayland {
+            display,
+            state,
+            flush,
+            ..
+        } = &self.backend
+        {
+            unsafe {
+                let st = &mut **state;
+                st.want_grab = grabbed;
+                wl_apply_grab(st);
+                let _ = flush(*display);
+            }
+        }
         if let LinuxBackend::X11 {
             display,
             window,
@@ -1030,6 +1958,30 @@ impl PlatformWindow {
                 let _ = ungrab(*display, 0);
             }
             flush(*display);
+        }
+        if grabbed {
+            self.warp_to_centre();
+        }
+    }
+
+    fn grab_centre(&self) -> (f64, f64) {
+        ((self.width / 2) as f64, (self.height / 2) as f64)
+    }
+
+    fn warp_to_centre(&self) {
+        if let LinuxBackend::X11 {
+            display,
+            window,
+            warp_pointer,
+            flush,
+            ..
+        } = &self.backend
+        {
+            if let Some(warp) = *warp_pointer {
+                let (cx, cy) = self.grab_centre();
+                let _ = warp(*display, 0, *window, 0, 0, 0, 0, cx as i32, cy as i32);
+                flush(*display);
+            }
         }
     }
 
@@ -1087,10 +2039,37 @@ impl PlatformWindow {
                 flush,
                 ..
             } => {
-                let _ = dispatch_pending(*display);
-                let _ = flush(*display);
                 unsafe {
                     let st = &mut **state;
+                    // read whatever the compositor sent without blocking
+                    if let (Some(prepare), Some(read), Some(cancel)) =
+                        (st.prepare_read, st.read_events, st.cancel_read)
+                    {
+                        if st.display_fd >= 0 {
+                            while prepare(*display) != 0 {
+                                let _ = dispatch_pending(*display);
+                            }
+                            let _ = flush(*display);
+                            let mut pfd = PollFd {
+                                fd: st.display_fd,
+                                events: 1, // POLLIN
+                                revents: 0,
+                            };
+                            if poll(&mut pfd as *mut PollFd, 1, 0) > 0 && (pfd.revents & 1) != 0 {
+                                let _ = read(*display);
+                            } else {
+                                cancel(*display);
+                            }
+                        }
+                    }
+                    let _ = dispatch_pending(*display);
+                    let _ = flush(*display);
+                    for ev in st.events.drain(..) {
+                        if let Event::Focused(f) = ev {
+                            self.focused = f;
+                        }
+                        events.push(ev);
+                    }
                     if let Some((w, h)) = st.pending_resize.take() {
                         if w != self.width || h != self.height {
                             self.width = w;
@@ -1164,14 +2143,26 @@ impl PlatformWindow {
                             let x = i32::from_ne_bytes([xev[64], xev[65], xev[66], xev[67]]) as f64;
                             let y = i32::from_ne_bytes([xev[68], xev[69], xev[70], xev[71]]) as f64;
                             events.push(Event::CursorMoved { x, y });
-                            if let Some((lx, ly)) = self.last_cursor {
-                                let dx = x - lx;
-                                let dy = y - ly;
+                            if self.cursor_grabbed {
+                                // measure from the centre and warp back there; the motion
+                                // event produced by the warp itself lands on the centre
+                                let (cx, cy) = self.grab_centre();
+                                let dx = x - cx;
+                                let dy = y - cy;
                                 if dx != 0.0 || dy != 0.0 {
                                     events.push(Event::MouseMotion { dx, dy });
+                                    self.warp_to_centre();
                                 }
+                            } else {
+                                if let Some((lx, ly)) = self.last_cursor {
+                                    let dx = x - lx;
+                                    let dy = y - ly;
+                                    if dx != 0.0 || dy != 0.0 {
+                                        events.push(Event::MouseMotion { dx, dy });
+                                    }
+                                }
+                                self.last_cursor = Some((x, y));
                             }
-                            self.last_cursor = Some((x, y));
                         }
                         9 => {
                             self.focused = true;
@@ -1262,6 +2253,29 @@ impl Drop for PlatformWindow {
                     }
                     if !state.is_null() {
                         let st = Box::from_raw(*state);
+                        for obj in [
+                            st.locked_pointer,
+                            st.relative_pointer,
+                            st.pointer,
+                            st.keyboard,
+                            st.cursor_surface,
+                            st.relative_manager,
+                            st.constraints,
+                            st.seat,
+                            st.shm,
+                        ] {
+                            if !obj.is_null() {
+                                proxy_destroy(obj);
+                            }
+                        }
+                        if let Some(destroy_theme) = st.cursor_theme_destroy {
+                            if !st.cursor_theme.is_null() {
+                                destroy_theme(st.cursor_theme);
+                            }
+                        }
+                        if !st.cursor_lib.is_null() {
+                            let _ = dlclose(st.cursor_lib);
+                        }
                         if !st.xdg_wm_base.is_null() {
                             proxy_destroy(st.xdg_wm_base);
                         }

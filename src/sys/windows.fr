@@ -20,6 +20,21 @@ struct Rect {
     bottom: i32,
 }
 
+/// RAWINPUTDEVICE
+#[repr(C)]
+struct RawInputDevice {
+    usage_page: u16,
+    usage: u16,
+    flags: u32,
+    target: *mut u8,
+}
+
+const WM_INPUT: u32 = 0x00FF;
+const RID_INPUT: u32 = 0x1000_0003;
+const RIDEV_REMOVE: u32 = 0x0000_0001;
+/// sizeof(RAWINPUTHEADER) on 64-bit Windows.
+const RAW_INPUT_HEADER_SIZE: u32 = 24;
+
 #[repr(C)]
 struct Point {
     x: i32,
@@ -84,6 +99,15 @@ extern "C" {
     fn LoadCursorW(hinstance: *mut u8, cursor_name: *const u16) -> *mut u8;
     fn SetCursor(hcursor: *mut u8) -> *mut u8;
     fn ClipCursor(rect: *const Rect) -> i32;
+    fn ClientToScreen(hwnd: *mut u8, point: *mut Point) -> i32;
+    fn RegisterRawInputDevices(devices: *const RawInputDevice, count: u32, size: u32) -> i32;
+    fn GetRawInputData(
+        raw: *mut u8,
+        command: u32,
+        data: *mut u8,
+        size: *mut u32,
+        header_size: u32,
+    ) -> u32;
     fn GetWindowRect(hwnd: *mut u8, rect: *mut Rect) -> i32;
     fn DestroyWindow(hwnd: *mut u8) -> i32;
     fn SetWindowTextW(hwnd: *mut u8, text: *const u16) -> i32;
@@ -629,22 +653,62 @@ impl PlatformWindow {
         }
     }
 
+    /// Grabbing confines the cursor to the centre of the client area and switches
+    /// `Event::MouseMotion` to raw (unaccelerated, unbounded) mouse deltas, as FPS-style
+    /// camera controls need; releasing restores the free cursor.
     pub(crate) fn set_cursor_grab(&mut self, grabbed: bool) {
+        if self.cursor_grabbed == grabbed {
+            return;
+        }
         self.cursor_grabbed = grabbed;
+        self.last_cursor = None;
         unsafe {
+            let dev = RawInputDevice {
+                usage_page: 0x01, // HID_USAGE_PAGE_GENERIC
+                usage: 0x02,      // HID_USAGE_GENERIC_MOUSE
+                flags: if grabbed { 0 } else { RIDEV_REMOVE },
+                target: if grabbed { self.hwnd } else { ptr::null_mut() },
+            };
+            let _ = RegisterRawInputDevices(
+                &dev as *const RawInputDevice,
+                1,
+                std::mem::size_of::<RawInputDevice>() as u32,
+            );
             if grabbed {
-                let mut r = Rect {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                };
-                if GetWindowRect(self.hwnd, &mut r as *mut Rect) != 0 {
-                    let _ = ClipCursor(&r as *const Rect);
-                }
+                self.clip_cursor_to_centre();
             } else {
                 let _ = ClipCursor(ptr::null());
             }
+        }
+    }
+
+    /// Pins the cursor to the centre of the client area (Windows drops the clip on focus
+    /// changes, so this is re-applied while the cursor is grabbed).
+    fn clip_cursor_to_centre(&self) {
+        unsafe {
+            let mut r = Rect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetClientRect(self.hwnd, &mut r as *mut Rect) == 0 {
+                return;
+            }
+            let mut c = Point {
+                x: (r.left + r.right) / 2,
+                y: (r.top + r.bottom) / 2,
+            };
+            if ClientToScreen(self.hwnd, &mut c as *mut Point) == 0 {
+                return;
+            }
+            let clip = Rect {
+                left: c.x,
+                top: c.y,
+                right: c.x + 1,
+                bottom: c.y + 1,
+            };
+            let _ = ClipCursor(&clip as *const Rect);
         }
     }
 
@@ -770,14 +834,48 @@ impl PlatformWindow {
                         let x = ((msg.l_param & 0xffff) as i16) as f64 / scale;
                         let y = (((msg.l_param >> 16) & 0xffff) as i16) as f64 / scale;
                         events.push(Event::CursorMoved { x, y });
-                        if let Some((lx, ly)) = self.last_cursor {
+                        if self.cursor_grabbed {
+                            // motion comes from WM_INPUT while grabbed
+                        } else if let Some((lx, ly)) = self.last_cursor {
                             let dx = x - lx;
                             let dy = y - ly;
                             if dx != 0.0 || dy != 0.0 {
                                 events.push(Event::MouseMotion { dx, dy });
                             }
                         }
-                        self.last_cursor = Some((x, y));
+                        if !self.cursor_grabbed {
+                            self.last_cursor = Some((x, y));
+                        }
+                    }
+                    WM_INPUT => {
+                        if self.cursor_grabbed {
+                            // RAWINPUT: header (24 bytes) + RAWMOUSE { usFlags u16, pad,
+                            // buttons u32, ulRawButtons u32, lLastX i32, lLastY i32, extra u32 }
+                            let mut buf = [0u8; 64];
+                            let mut size = buf.len() as u32;
+                            let got = GetRawInputData(
+                                msg.l_param as *mut u8,
+                                RID_INPUT,
+                                buf.as_mut_ptr(),
+                                &mut size as *mut u32,
+                                RAW_INPUT_HEADER_SIZE,
+                            );
+                            let rd = |o: usize| {
+                                i32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]])
+                            };
+                            let is_mouse = rd(0) == 0; // RIM_TYPEMOUSE
+                            let absolute = buf[24] & 1 != 0; // MOUSE_MOVE_ABSOLUTE
+                            if got != 0xffff_ffff && got >= 44 && is_mouse && !absolute {
+                                let dx = rd(36);
+                                let dy = rd(40);
+                                if dx != 0 || dy != 0 {
+                                    events.push(Event::MouseMotion {
+                                        dx: dx as f64,
+                                        dy: dy as f64,
+                                    });
+                                }
+                            }
+                        }
                     }
                     0x0201 => events.push(Event::MouseInput {
                         button: MouseButton::Left,
@@ -906,6 +1004,9 @@ impl PlatformWindow {
                 events.push(Event::ScaleFactorChanged(
                     (dpi as f64) / (USER_DEFAULT_SCREEN_DPI as f64),
                 ));
+            }
+            if self.cursor_grabbed && self.focused {
+                self.clip_cursor_to_centre();
             }
             if GetClientRect(self.hwnd, &mut r as *mut Rect) != 0 {
                 let nw = (r.right - r.left).max(1) as u32;
