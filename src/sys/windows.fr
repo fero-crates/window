@@ -667,6 +667,12 @@ impl PlatformWindow {
     }
 
     pub(crate) fn set_ime_cursor_area(&mut self, x: i32, y: i32, width: u32, height: u32) {
+        // Logical rectangle -> physical pixels for IMM.
+        let scale = (self.dpi as f64) / (USER_DEFAULT_SCREEN_DPI as f64);
+        let x = ((x as f64) * scale).round() as i32;
+        let y = ((y as f64) * scale).round() as i32;
+        let width = ((width as f64) * scale).round() as u32;
+        let height = ((height as f64) * scale).round() as u32;
         unsafe {
             let imm = LoadLibraryA(b"imm32.dll\0".as_ptr());
             if imm.is_null() {
@@ -758,8 +764,11 @@ impl PlatformWindow {
                         }
                     }
                     0x0200 => {
-                        let x = ((msg.l_param & 0xffff) as i16) as f64;
-                        let y = (((msg.l_param >> 16) & 0xffff) as i16) as f64;
+                        // WM_MOUSEMOVE carries physical client pixels; events use logical
+                        // coordinates (see `Event::CursorMoved`), like the macOS backend.
+                        let scale = (self.dpi as f64) / (USER_DEFAULT_SCREEN_DPI as f64);
+                        let x = ((msg.l_param & 0xffff) as i16) as f64 / scale;
+                        let y = (((msg.l_param >> 16) & 0xffff) as i16) as f64 / scale;
                         events.push(Event::CursorMoved { x, y });
                         if let Some((lx, ly)) = self.last_cursor {
                             let dx = x - lx;
