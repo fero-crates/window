@@ -7,8 +7,8 @@ use crate::{
     WindowAttributes,
     error::{WindowError, WindowResult},
     event::{
-        ElementState, Event, GamepadId, GamepadState, ImeEvent, KeyCode, Modifiers, MouseButton,
-        RawWindowHandle,
+        CursorIcon, ElementState, Event, GamepadId, GamepadState, ImeEvent, KeyCode, Modifiers,
+        MouseButton, RawWindowHandle,
     },
 };
 
@@ -81,6 +81,8 @@ extern "C" {
     ) -> *mut u8;
     fn ShowWindow(hwnd: *mut u8, cmd_show: i32) -> i32;
     fn ShowCursor(show: i32) -> i32;
+    fn LoadCursorW(hinstance: *mut u8, cursor_name: *const u16) -> *mut u8;
+    fn SetCursor(hcursor: *mut u8) -> *mut u8;
     fn ClipCursor(rect: *const Rect) -> i32;
     fn GetWindowRect(hwnd: *mut u8, rect: *mut Rect) -> i32;
     fn DestroyWindow(hwnd: *mut u8) -> i32;
@@ -230,6 +232,19 @@ pub(crate) fn poll_gamepads() -> Vec<GamepadState> {
 }
 
 extern "C" fn wnd_proc(hwnd: *mut u8, msg: u32, wp: usize, lp: isize) -> isize {
+    if msg == 0x0005 {
+        let w = (lp as usize & 0xFFFF) as u32;
+        let h = ((lp as usize >> 16) & 0xFFFF) as u32;
+        if w > 0 && h > 0 {
+            super::notify_live_resize(crate::WindowSize {
+                physical_width: w,
+                physical_height: h,
+                logical_width: w,
+                logical_height: h,
+                scale_factor: 1.0,
+            });
+        }
+    }
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
@@ -434,6 +449,24 @@ impl PlatformWindow {
             self.cursor_visible = visible;
             unsafe {
                 let _ = ShowCursor(if visible { 1 } else { 0 });
+            }
+        }
+    }
+
+    pub(crate) fn set_cursor_icon(&mut self, icon: CursorIcon) {
+        let idc: usize = match icon {
+            CursorIcon::Default => 32512,                     // IDC_ARROW
+            CursorIcon::Pointer => 32649,                     // IDC_HAND
+            CursorIcon::Text => 32513,                        // IDC_IBEAM
+            CursorIcon::ResizeH => 32644,                     // IDC_SIZEWE
+            CursorIcon::ResizeV => 32645,                     // IDC_SIZENS
+            CursorIcon::ResizeNwSe => 32642,                  // IDC_SIZENWSE
+            CursorIcon::Grab | CursorIcon::Grabbing => 32646, // IDC_SIZEALL
+        };
+        unsafe {
+            let hc = LoadCursorW(ptr::null_mut(), idc as *const u16);
+            if !hc.is_null() {
+                let _ = SetCursor(hc);
             }
         }
     }

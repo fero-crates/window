@@ -1,5 +1,27 @@
 //! Window, keyboard, and mouse input events.
 
+/// OS mouse cursor shape passed to [`crate::Window::set_cursor_icon`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CursorIcon {
+    /// Default system arrow pointer.
+    #[default]
+    Default,
+    /// Interactive clickable pointing hand.
+    Pointer,
+    /// Text selection I-beam cursor.
+    Text,
+    /// Horizontal east-west resize cursor (`↔`).
+    ResizeH,
+    /// Vertical north-south resize cursor (`↕`).
+    ResizeV,
+    /// Diagonal northwest-southeast resize cursor (`↘`).
+    ResizeNwSe,
+    /// Open hand / grab cursor.
+    Grab,
+    /// Closed hand / grabbing cursor.
+    Grabbing,
+}
+
 /// Pressed or released state of a keyboard key or mouse button.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ElementState {

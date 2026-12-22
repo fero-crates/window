@@ -14,8 +14,8 @@ use crate::{
     WindowAttributes,
     error::{WindowError, WindowResult},
     event::{
-        ElementState, Event, GamepadId, GamepadState, ImeEvent, KeyCode, Modifiers, MouseButton,
-        RawWindowHandle,
+        CursorIcon, ElementState, Event, GamepadId, GamepadState, ImeEvent, KeyCode, Modifiers,
+        MouseButton, RawWindowHandle,
     },
 };
 
@@ -1008,6 +1008,8 @@ impl PlatformWindow {
     pub(crate) fn set_cursor_visible(&mut self, visible: bool) {
         self.cursor_visible = visible;
     }
+
+    pub(crate) fn set_cursor_icon(&mut self, _icon: CursorIcon) {}
 
     pub(crate) fn set_cursor_grab(&mut self, grabbed: bool) {
         self.cursor_grabbed = grabbed;

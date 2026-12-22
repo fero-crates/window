@@ -14,8 +14,8 @@ use crate::{
     WindowAttributes,
     error::{WindowError, WindowResult},
     event::{
-        ElementState, Event, GamepadId, GamepadState, ImeEvent, KeyCode, Modifiers, MouseButton,
-        RawWindowHandle,
+        CursorIcon, ElementState, Event, GamepadId, GamepadState, ImeEvent, KeyCode, Modifiers,
+        MouseButton, RawWindowHandle,
     },
 };
 
@@ -55,16 +55,357 @@ extern "C" {
     ) -> ObjcClass;
     fn objc_registerClassPair(cls: ObjcClass);
     fn class_addMethod(cls: ObjcClass, name: ObjcSel, imp: *const u8, types: *const u8) -> u8;
+    fn class_addProtocol(cls: ObjcClass, protocol: *mut u8) -> u8;
+    fn objc_getProtocol(name: *const u8) -> *mut u8;
     fn sel_registerName(name: *const u8) -> ObjcSel;
     fn objc_msgSend();
 }
 
+const NS_NOT_FOUND: usize = isize::MAX as usize;
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct NSRange {
+    location: usize,
+    length: usize,
+}
+
 static CLOSE_REQUESTED: AtomicBool = AtomicBool::new(false);
+static IME_ENABLED: AtomicBool = AtomicBool::new(true);
 static DRAG_EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
+static IME_EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
+static IME_MARKED_TEXT: Mutex<String> = Mutex::new(String::new());
+static IME_CURSOR_AREA: Mutex<(f64, f64, f64, f64)> = Mutex::new((40.0, 40.0, 2.0, 20.0));
+
+unsafe fn extract_ns_text(obj: ObjcId) -> String {
+    if obj.is_null() {
+        return String::new();
+    }
+    let responds: extern "C" fn(ObjcId, ObjcSel, ObjcSel) -> u8 =
+        transmute(objc_msgSend as *const u8);
+    let str_sel = sel(b"string\0");
+    let ns_str = if responds(obj, sel(b"respondsToSelector:\0"), str_sel) != 0 {
+        msg0_id(obj, str_sel)
+    } else {
+        obj
+    };
+    from_ns_string(ns_str)
+}
+
+extern "C" fn view_accepts_first_responder(_self: ObjcId, _cmd: ObjcSel) -> u8 {
+    1
+}
+
+extern "C" fn view_key_down(this: ObjcId, _cmd: ObjcSel, event: ObjcId) {
+    if !IME_ENABLED.load(Ordering::SeqCst) || event.is_null() {
+        return;
+    }
+    unsafe {
+        let _pool = AutoreleasePool::new();
+        let flags = msg0_usize(event, sel(b"modifierFlags\0"));
+        // Skip text input interpretation for Command/Control shortcuts
+        if (flags & ((1 << 20) | (1 << 18))) != 0 {
+            return;
+        }
+        let arr_with_obj: extern "C" fn(ObjcId, ObjcSel, ObjcId) -> ObjcId =
+            transmute(objc_msgSend as *const u8);
+        let arr = arr_with_obj(cls(b"NSArray\0"), sel(b"arrayWithObject:\0"), event);
+        if !arr.is_null() {
+            msg1_void_id(this, sel(b"interpretKeyEvents:\0"), arr);
+        }
+    }
+}
+
+extern "C" fn view_do_command_by_selector(_self: ObjcId, _cmd: ObjcSel, _sel: ObjcSel) {
+    // Intentionally swallow unhandled key commands (Enter/Backspace/Arrows/Esc) so AppKit never
+    // rings NSBeep().
+}
+
+extern "C" fn view_insert_text(
+    _self: ObjcId,
+    _cmd: ObjcSel,
+    string: ObjcId,
+    _replacement: NSRange,
+) {
+    unsafe {
+        let _pool = AutoreleasePool::new();
+        let text = extract_ns_text(string);
+        if let Ok(mut m) = IME_MARKED_TEXT.lock() {
+            m.clear();
+        }
+        if !text.is_empty() {
+            if let Ok(mut q) = IME_EVENTS.lock() {
+                q.push(Event::Ime(ImeEvent::Commit(text)));
+            }
+        }
+    }
+}
+
+extern "C" fn view_set_marked_text(
+    _self: ObjcId,
+    _cmd: ObjcSel,
+    string: ObjcId,
+    selected_range: NSRange,
+    _replacement: NSRange,
+) {
+    unsafe {
+        let _pool = AutoreleasePool::new();
+        let text = extract_ns_text(string);
+        if let Ok(mut m) = IME_MARKED_TEXT.lock() {
+            *m = text.clone();
+        }
+        let cursor = if text.is_empty() {
+            None
+        } else {
+            Some((
+                selected_range.location,
+                selected_range.location + selected_range.length,
+            ))
+        };
+        if let Ok(mut q) = IME_EVENTS.lock() {
+            q.push(Event::Ime(ImeEvent::Preedit(text, cursor)));
+        }
+    }
+}
+
+extern "C" fn view_unmark_text(_self: ObjcId, _cmd: ObjcSel) {
+    if let Ok(mut m) = IME_MARKED_TEXT.lock() {
+        m.clear();
+    }
+    if let Ok(mut q) = IME_EVENTS.lock() {
+        q.push(Event::Ime(ImeEvent::Preedit(String::new(), None)));
+    }
+}
+
+extern "C" fn view_has_marked_text(_self: ObjcId, _cmd: ObjcSel) -> u8 {
+    if let Ok(m) = IME_MARKED_TEXT.lock() {
+        if !m.is_empty() {
+            return 1;
+        }
+    }
+    0
+}
+
+extern "C" fn view_marked_range(_self: ObjcId, _cmd: ObjcSel) -> NSRange {
+    if let Ok(m) = IME_MARKED_TEXT.lock() {
+        if !m.is_empty() {
+            let len: usize = m.encode_utf16().count();
+            return NSRange {
+                location: 0,
+                length: len,
+            };
+        }
+    }
+    NSRange {
+        location: NS_NOT_FOUND,
+        length: 0,
+    }
+}
+
+extern "C" fn view_selected_range(_self: ObjcId, _cmd: ObjcSel) -> NSRange {
+    NSRange {
+        location: 0,
+        length: 0,
+    }
+}
+
+extern "C" fn view_valid_attributes_for_marked_text(_self: ObjcId, _cmd: ObjcSel) -> ObjcId {
+    unsafe { msg0_id(cls(b"NSArray\0"), sel(b"array\0")) }
+}
+
+extern "C" fn view_attributed_substring(
+    _self: ObjcId,
+    _cmd: ObjcSel,
+    _range: NSRange,
+    _actual: *mut NSRange,
+) -> ObjcId {
+    ptr::null_mut()
+}
+
+extern "C" fn view_first_rect_for_char_range(
+    this: ObjcId,
+    _cmd: ObjcSel,
+    _range: NSRange,
+    _actual: *mut NSRange,
+) -> CGRect {
+    unsafe {
+        let _pool = AutoreleasePool::new();
+        let (ax, ay, aw, ah) = IME_CURSOR_AREA
+            .lock()
+            .ok()
+            .map_or((40.0, 40.0, 2.0, 20.0), |g| *g);
+        let bounds = msg0_cgrect(this, sel(b"bounds\0"));
+        let view_rect = CGRect {
+            origin: CGPoint {
+                x: ax,
+                y: (bounds.size.height - ay - ah).max(0.0),
+            },
+            size: CGSize {
+                width: aw.max(1.0),
+                height: ah.max(1.0),
+            },
+        };
+        let conv_to_win: extern "C" fn(ObjcId, ObjcSel, CGRect, ObjcId) -> CGRect =
+            transmute(objc_msgSend as *const u8);
+        let win_rect = conv_to_win(
+            this,
+            sel(b"convertRect:toView:\0"),
+            view_rect,
+            ptr::null_mut(),
+        );
+        let win = msg0_id(this, sel(b"window\0"));
+        if win.is_null() {
+            return win_rect;
+        }
+        let conv_to_scr: extern "C" fn(ObjcId, ObjcSel, CGRect) -> CGRect =
+            transmute(objc_msgSend as *const u8);
+        conv_to_scr(win, sel(b"convertRectToScreen:\0"), win_rect)
+    }
+}
+
+extern "C" fn view_char_index_for_point(_self: ObjcId, _cmd: ObjcSel, _pt: CGPoint) -> usize {
+    0
+}
+
+unsafe fn get_or_register_content_view_class() -> ObjcClass {
+    let existing = cls(b"FeroContentView\0");
+    if !existing.is_null() {
+        return existing;
+    }
+    let ns_view = cls(b"NSView\0");
+    let vcls = objc_allocateClassPair(ns_view, b"FeroContentView\0".as_ptr(), 0);
+    if !vcls.is_null() {
+        let proto = objc_getProtocol(b"NSTextInputClient\0".as_ptr());
+        if !proto.is_null() {
+            let _ = class_addProtocol(vcls, proto);
+        }
+        let _ = class_addMethod(
+            vcls,
+            sel(b"acceptsFirstResponder\0"),
+            view_accepts_first_responder as *const u8,
+            b"B@:\0".as_ptr(),
+        );
+        let _ = class_addMethod(
+            vcls,
+            sel(b"canBecomeKeyView\0"),
+            view_accepts_first_responder as *const u8,
+            b"B@:\0".as_ptr(),
+        );
+        let _ = class_addMethod(
+            vcls,
+            sel(b"keyDown:\0"),
+            view_key_down as *const u8,
+            b"v@:@\0".as_ptr(),
+        );
+        let _ = class_addMethod(
+            vcls,
+            sel(b"doCommandBySelector:\0"),
+            view_do_command_by_selector as *const u8,
+            b"v@::\0".as_ptr(),
+        );
+        let _ = class_addMethod(
+            vcls,
+            sel(b"insertText:replacementRange:\0"),
+            view_insert_text as *const u8,
+            b"v@:@{_NSRange=QQ}\0".as_ptr(),
+        );
+        let _ = class_addMethod(
+            vcls,
+            sel(b"setMarkedText:selectedRange:replacementRange:\0"),
+            view_set_marked_text as *const u8,
+            b"v@:@{_NSRange=QQ}{_NSRange=QQ}\0".as_ptr(),
+        );
+        let _ = class_addMethod(
+            vcls,
+            sel(b"unmarkText\0"),
+            view_unmark_text as *const u8,
+            b"v@:\0".as_ptr(),
+        );
+        let _ = class_addMethod(
+            vcls,
+            sel(b"hasMarkedText\0"),
+            view_has_marked_text as *const u8,
+            b"B@:\0".as_ptr(),
+        );
+        let _ = class_addMethod(
+            vcls,
+            sel(b"markedRange\0"),
+            view_marked_range as *const u8,
+            b"{_NSRange=QQ}@:\0".as_ptr(),
+        );
+        let _ = class_addMethod(
+            vcls,
+            sel(b"selectedRange\0"),
+            view_selected_range as *const u8,
+            b"{_NSRange=QQ}@:\0".as_ptr(),
+        );
+        let _ = class_addMethod(
+            vcls,
+            sel(b"validAttributesForMarkedText\0"),
+            view_valid_attributes_for_marked_text as *const u8,
+            b"@@:\0".as_ptr(),
+        );
+        let _ = class_addMethod(
+            vcls,
+            sel(b"attributedSubstringForProposedRange:actualRange:\0"),
+            view_attributed_substring as *const u8,
+            b"@@:{_NSRange=QQ}^{_NSRange=QQ}\0".as_ptr(),
+        );
+        let _ = class_addMethod(
+            vcls,
+            sel(b"firstRectForCharacterRange:actualRange:\0"),
+            view_first_rect_for_char_range as *const u8,
+            b"{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}^{_NSRange=QQ}\0".as_ptr(),
+        );
+        let _ = class_addMethod(
+            vcls,
+            sel(b"characterIndexForPoint:\0"),
+            view_char_index_for_point as *const u8,
+            b"Q@:{CGPoint=dd}\0".as_ptr(),
+        );
+        objc_registerClassPair(vcls);
+    }
+    vcls
+}
 
 extern "C" fn delegate_window_should_close(_self: ObjcId, _cmd: ObjcSel, _sender: ObjcId) -> u8 {
     CLOSE_REQUESTED.store(true, Ordering::SeqCst);
     0 // Return NO so application controls close lifecycle via Event::CloseRequested
+}
+
+extern "C" fn delegate_window_did_resize(_self: ObjcId, _cmd: ObjcSel, notification: ObjcId) {
+    unsafe {
+        let _pool = AutoreleasePool::new();
+        if notification.is_null() {
+            return;
+        }
+        let ns_window = msg0_id(notification, sel(b"object\0"));
+        if ns_window.is_null() {
+            return;
+        }
+        let ns_view = msg0_id(ns_window, sel(b"contentView\0"));
+        if ns_view.is_null() {
+            return;
+        }
+        let bounds = msg0_cgrect(ns_view, sel(b"bounds\0"));
+        let lw = (bounds.size.width + 0.5).max(1.0) as u32;
+        let lh = (bounds.size.height + 0.5).max(1.0) as u32;
+        let raw_scale = msg0_f64(ns_window, sel(b"backingScaleFactor\0"));
+        let scale = if raw_scale > 0.0 { raw_scale } else { 1.0 };
+        let layer = msg0_id(ns_view, sel(b"layer\0"));
+        if !layer.is_null() {
+            msg1_void_f64(layer, sel(b"setContentsScale:\0"), scale);
+        }
+        let pw = (lw as f64 * scale + 0.5).max(1.0) as u32;
+        let ph = (lh as f64 * scale + 0.5).max(1.0) as u32;
+        super::notify_live_resize(crate::WindowSize {
+            physical_width: pw,
+            physical_height: ph,
+            logical_width: lw,
+            logical_height: lh,
+            scale_factor: scale,
+        });
+    }
 }
 
 unsafe fn extract_dragged_paths(sender: ObjcId) -> Vec<String> {
@@ -141,6 +482,12 @@ unsafe fn get_or_register_delegate_class() -> ObjcClass {
             sel(b"windowShouldClose:\0"),
             delegate_window_should_close as *const u8,
             b"B@:@\0".as_ptr(),
+        );
+        let _ = class_addMethod(
+            del_cls,
+            sel(b"windowDidResize:\0"),
+            delegate_window_did_resize as *const u8,
+            b"v@:@\0".as_ptr(),
         );
         let _ = class_addMethod(
             del_cls,
@@ -541,6 +888,7 @@ pub(crate) struct PlatformWindow {
     visible: bool,
     focused: bool,
     cursor_visible: bool,
+    cursor_icon: CursorIcon,
     cursor_grabbed: bool,
     fullscreen: bool,
     ime_allowed: bool,
@@ -644,13 +992,33 @@ impl PlatformWindow {
                 msg1_void_id(ns_window, sel(b"registerForDraggedTypes:\0"), drag_types);
             }
 
-            let ns_view = msg0_id(ns_window, sel(b"contentView\0"));
+            let view_cls = get_or_register_content_view_class();
+            let ns_view = if !view_cls.is_null() {
+                let v_alloc = msg0_id(view_cls, sel(b"alloc\0"));
+                let init_frame: extern "C" fn(ObjcId, ObjcSel, CGRect) -> ObjcId =
+                    transmute(objc_msgSend as *const u8);
+                let frame = CGRect {
+                    origin: CGPoint { x: 0.0, y: 0.0 },
+                    size: rect.size,
+                };
+                let v = init_frame(v_alloc, sel(b"initWithFrame:\0"), frame);
+                if !v.is_null() {
+                    msg1_void_id(ns_window, sel(b"setContentView:\0"), v);
+                    let _ = msg1_void_id(ns_window, sel(b"makeFirstResponder:\0"), v);
+                    v
+                } else {
+                    msg0_id(ns_window, sel(b"contentView\0"))
+                }
+            } else {
+                msg0_id(ns_window, sel(b"contentView\0"))
+            };
             if ns_view.is_null() {
                 msg0_void(ns_window, sel(b"release\0"));
                 return Err(WindowError::Platform(
                     "NSWindow contentView returned null".to_string(),
                 ));
             }
+            IME_ENABLED.store(true, Ordering::SeqCst);
 
             let scale = msg0_f64(ns_window, sel(b"backingScaleFactor\0"));
             let scale_factor = if scale > 0.0 { scale } else { 1.0 };
@@ -667,6 +1035,10 @@ impl PlatformWindow {
             let _ = msg0_id(metal_layer, sel(b"retain\0"));
             msg1_void_f64(metal_layer, sel(b"setContentsScale:\0"), scale_factor);
             msg1_void_id(ns_view, sel(b"setLayer:\0"), metal_layer);
+            // Anchor layer contents top-left so AppKit never rubber-band stretches during resize.
+            let set_placement: extern "C" fn(ObjcId, ObjcSel, isize) =
+                transmute(objc_msgSend as *const u8);
+            set_placement(ns_view, sel(b"setLayerContentsPlacement:\0"), 5);
 
             if attrs.visible {
                 msg0_void(ns_window, sel(b"center\0"));
@@ -687,6 +1059,7 @@ impl PlatformWindow {
                 visible: attrs.visible,
                 focused: attrs.visible,
                 cursor_visible: true,
+                cursor_icon: CursorIcon::Default,
                 cursor_grabbed: false,
                 fullscreen: false,
                 ime_allowed: true,
@@ -750,6 +1123,31 @@ impl PlatformWindow {
         }
     }
 
+    pub(crate) fn set_cursor_icon(&mut self, icon: CursorIcon) {
+        if self.cursor_icon == icon {
+            return;
+        }
+        self.cursor_icon = icon;
+        unsafe {
+            let _pool = AutoreleasePool::new();
+            let cursor_cls = cls(b"NSCursor\0");
+            let s: &[u8] = match icon {
+                CursorIcon::Default => b"arrowCursor\0",
+                CursorIcon::Pointer => b"pointingHandCursor\0",
+                CursorIcon::Text => b"IBeamCursor\0",
+                CursorIcon::ResizeH => b"resizeLeftRightCursor\0",
+                CursorIcon::ResizeV => b"resizeUpDownCursor\0",
+                CursorIcon::ResizeNwSe => b"crosshairCursor\0",
+                CursorIcon::Grab => b"openHandCursor\0",
+                CursorIcon::Grabbing => b"closedHandCursor\0",
+            };
+            let cur = msg0_id(cursor_cls, sel(s));
+            if !cur.is_null() {
+                msg0_void(cur, sel(b"set\0"));
+            }
+        }
+    }
+
     pub(crate) fn set_cursor_grab(&mut self, grabbed: bool) {
         if self.cursor_grabbed == grabbed {
             return;
@@ -774,6 +1172,12 @@ impl PlatformWindow {
     pub(crate) fn set_ime_allowed(&mut self, allowed: bool) {
         if self.ime_allowed != allowed {
             self.ime_allowed = allowed;
+            IME_ENABLED.store(allowed, Ordering::SeqCst);
+            if !allowed {
+                if let Ok(mut m) = IME_MARKED_TEXT.lock() {
+                    m.clear();
+                }
+            }
             self.pending_events.push(Event::Ime(if allowed {
                 ImeEvent::Enabled
             } else {
@@ -782,7 +1186,16 @@ impl PlatformWindow {
         }
     }
 
-    pub(crate) fn set_ime_cursor_area(&mut self, _x: i32, _y: i32, _width: u32, _height: u32) {}
+    pub(crate) fn set_ime_cursor_area(&mut self, x: i32, y: i32, width: u32, height: u32) {
+        if let Ok(mut area) = IME_CURSOR_AREA.lock() {
+            *area = (
+                x as f64,
+                y as f64,
+                width.max(1) as f64,
+                height.max(1) as f64,
+            );
+        }
+    }
 
     pub(crate) fn is_closed(&self) -> bool {
         self.closed
@@ -824,20 +1237,14 @@ impl PlatformWindow {
                 if ev.is_null() {
                     break;
                 }
-                let ev_ty = msg0_usize(ev, sel(b"type\0"));
+                let _ev_ty = msg0_usize(ev, sel(b"type\0"));
                 self.translate_event(ev, &mut events);
-                // Do not forward normal keyDown events (type 10) to NSApp.sendEvent unless the
-                // Command modifier is held (system shortcuts like Cmd+Q/Cmd+M/Cmd+H); otherwise
-                // the default NSWindow/NSView responder triggers NSBeep() on every keypress.
-                let forward_to_app = if ev_ty == 10 {
-                    let flags = msg0_usize(ev, sel(b"modifierFlags\0"));
-                    (flags & (1 << 20)) != 0
-                } else {
-                    true
-                };
-                if forward_to_app {
-                    msg1_void_id(self.app, sel(b"sendEvent:\0"), ev);
-                }
+                // FeroContentView handles keyDown via NSTextInputClient (interpretKeyEvents:)
+                // and swallows doCommandBySelector: so IME works natively with zero NSBeep().
+                msg1_void_id(self.app, sel(b"sendEvent:\0"), ev);
+            }
+            if let Ok(mut ime_q) = IME_EVENTS.lock() {
+                events.append(&mut *ime_q);
             }
 
             // Detect user clicking the close button via NSWindowDelegate or window visibility.
@@ -946,19 +1353,14 @@ impl PlatformWindow {
                     state,
                     modifiers: map_macos_modifiers(flags),
                 });
-                if ty == 10 {
+                if ty == 10 && !self.ime_allowed {
                     let chars_ns = msg0_id(ev, sel(b"characters\0"));
                     let text = from_ns_string(chars_ns);
-                    let mut printable = String::new();
                     for ch in text.chars() {
                         let cp = ch as u32;
                         if cp >= 0x20 && !(cp >= 0xF700 && cp <= 0xF8FF) {
                             out.push(Event::CharInput(ch));
-                            printable.push(ch);
                         }
-                    }
-                    if self.ime_allowed && printable.chars().count() > 1 {
-                        out.push(Event::Ime(ImeEvent::Commit(printable)));
                     }
                 }
             }

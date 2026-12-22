@@ -10,8 +10,8 @@ use crate::{
     WindowAttributes,
     error::{WindowError, WindowResult},
     event::{
-        ElementState, Event, GamepadId, GamepadState, ImeEvent, KeyCode, Modifiers, MouseButton,
-        RawWindowHandle,
+        CursorIcon, ElementState, Event, GamepadId, GamepadState, ImeEvent, KeyCode, Modifiers,
+        MouseButton, RawWindowHandle,
     },
 };
 
@@ -481,6 +481,23 @@ impl PlatformWindow {
         let style = self.canvas.get("style");
         if style.type_of() == Type::Object {
             style.set("cursor", if visible { "default" } else { "none" });
+        }
+    }
+
+    pub(crate) fn set_cursor_icon(&mut self, icon: CursorIcon) {
+        let css = match icon {
+            CursorIcon::Default => "default",
+            CursorIcon::Pointer => "pointer",
+            CursorIcon::Text => "text",
+            CursorIcon::ResizeH => "ew-resize",
+            CursorIcon::ResizeV => "ns-resize",
+            CursorIcon::ResizeNwSe => "nwse-resize",
+            CursorIcon::Grab => "grab",
+            CursorIcon::Grabbing => "grabbing",
+        };
+        let style = self.canvas.get("style");
+        if style.type_of() == Type::Object {
+            style.set("cursor", css);
         }
     }
 

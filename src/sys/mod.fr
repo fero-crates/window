@@ -1,5 +1,61 @@
 //! Platform-specific native window backends.
 
+use std::sync::Mutex;
+
+use crate::WindowSize;
+
+#[derive(Copy, Clone)]
+struct LiveResizeHook {
+    ctx: usize,
+    call: fn(usize, WindowSize),
+}
+
+static LIVE_RESIZE_HOOK: Mutex<Option<LiveResizeHook>> = Mutex::new(None);
+
+struct LiveResizeGuard {
+    prev: Option<LiveResizeHook>,
+}
+
+impl Drop for LiveResizeGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = LIVE_RESIZE_HOOK.lock() {
+            *g = self.prev;
+        }
+    }
+}
+
+fn live_resize_trampoline<F: FnMut(WindowSize)>(ctx: usize, size: WindowSize) {
+    unsafe {
+        let cb = &mut *(ctx as *mut F);
+        cb(size);
+    }
+}
+
+pub(crate) fn with_live_resize_hook<F, R, Run>(on_resize: &mut F, run: Run) -> R
+where
+    F: FnMut(WindowSize),
+    Run: FnOnce() -> R,
+{
+    let hook = LiveResizeHook {
+        ctx: (on_resize as *mut F) as usize,
+        call: live_resize_trampoline::<F>,
+    };
+    let prev = LIVE_RESIZE_HOOK
+        .lock()
+        .ok()
+        .and_then(|mut g| g.replace(hook));
+    let _guard = LiveResizeGuard { prev };
+    run()
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(crate) fn notify_live_resize(size: WindowSize) {
+    let hook = LIVE_RESIZE_HOOK.lock().ok().and_then(|g| *g);
+    if let Some(h) = hook {
+        (h.call)(h.ctx, size);
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
