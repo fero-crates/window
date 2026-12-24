@@ -422,6 +422,21 @@ fn opens_menu(msg: &Msg) -> bool {
     matches!(msg.message, 0x0104 | 0x0105) && matches!(msg.w_param, 0x12 | 0x79)
 }
 
+/// The key of a message; the virtual key alone does not tell left from right.
+fn message_key(msg: &Msg) -> KeyCode {
+    let extended = (msg.l_param >> 24) & 1 != 0;
+    let scan = (msg.l_param >> 16) & 0xff;
+    match msg.w_param {
+        0x10 if scan == 0x36 => KeyCode::ShiftRight,
+        0x10 => KeyCode::ShiftLeft,
+        0x11 if extended => KeyCode::ControlRight,
+        0x11 => KeyCode::ControlLeft,
+        0x12 if extended => KeyCode::AltRight,
+        0x12 => KeyCode::AltLeft,
+        vk => map_win32_vk(vk as u32),
+    }
+}
+
 fn map_win32_vk(vk: u32) -> KeyCode {
     match vk {
         0x41 => KeyCode::KeyA,
@@ -487,6 +502,8 @@ fn map_win32_vk(vk: u32) -> KeyCode {
         0x23 => KeyCode::End,
         0x21 => KeyCode::PageUp,
         0x22 => KeyCode::PageDown,
+        0x5b => KeyCode::MetaLeft,
+        0x5c => KeyCode::MetaRight,
         other => KeyCode::Unknown(other),
     }
 }
@@ -503,6 +520,8 @@ pub(crate) struct PlatformWindow {
     cursor_visible: bool,
     cursor_grabbed: bool,
     last_cursor: Option<(f64, f64)>,
+    /// First half of a character which `WM_CHAR` reports in two messages.
+    high_surrogate: u32,
     fullscreen: bool,
     ime_allowed: bool,
     pending_events: Vec<Event>,
@@ -616,6 +635,7 @@ impl PlatformWindow {
                 cursor_visible: true,
                 cursor_grabbed: false,
                 last_cursor: None,
+                high_surrogate: 0,
                 fullscreen: false,
                 ime_allowed: true,
                 pending_events: Vec::new(),
@@ -850,18 +870,31 @@ impl PlatformWindow {
                     }
                     // WM_KEYDOWN, and WM_SYSKEYDOWN for F10 and keys pressed with Alt
                     0x0100 | 0x0104 => events.push(Event::KeyboardInput {
-                        key: map_win32_vk(msg.w_param as u32),
+                        key: message_key(&msg),
                         state: ElementState::Pressed,
                         modifiers: active_modifiers(),
                     }),
                     // WM_KEYUP, WM_SYSKEYUP
                     0x0101 | 0x0105 => events.push(Event::KeyboardInput {
-                        key: map_win32_vk(msg.w_param as u32),
+                        key: message_key(&msg),
                         state: ElementState::Released,
                         modifiers: active_modifiers(),
                     }),
                     0x0102 => {
-                        if let Some(ch) = char::from_u32(msg.w_param as u32) {
+                        // WM_CHAR carries UTF-16: other planes arrive as two messages
+                        let unit = msg.w_param as u32;
+                        let high = std::mem::take(&mut self.high_surrogate);
+                        let code = match unit {
+                            0xd800..=0xdbff => {
+                                self.high_surrogate = unit;
+                                0
+                            }
+                            0xdc00..=0xdfff if high != 0 => {
+                                0x10000 + ((high - 0xd800) << 10) + (unit - 0xdc00)
+                            }
+                            _ => unit,
+                        };
+                        if let Some(ch) = char::from_u32(code).filter(|c| !c.is_control()) {
                             events.push(Event::CharInput(ch));
                         }
                     }
@@ -946,6 +979,23 @@ impl PlatformWindow {
                             delta_y: delta,
                         });
                     }
+                    0x020E => {
+                        // WM_MOUSEHWHEEL
+                        let delta = (((msg.w_param >> 16) & 0xffff) as i16) as f64 / 120.0;
+                        events.push(Event::MouseWheel {
+                            delta_x: delta,
+                            delta_y: 0.0,
+                        });
+                    }
+                    0x020B | 0x020C => events.push(Event::MouseInput {
+                        // WM_XBUTTONDOWN, WM_XBUTTONUP: back is 3, forward is 4
+                        button: MouseButton::Other(((msg.w_param >> 16) & 0xffff) as u16 + 2),
+                        state: if msg.message == 0x020B {
+                            ElementState::Pressed
+                        } else {
+                            ElementState::Released
+                        },
+                    }),
                     0x010D => {
                         if self.ime_allowed {
                             events.push(Event::Ime(ImeEvent::Enabled));

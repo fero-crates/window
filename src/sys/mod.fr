@@ -64,6 +64,8 @@ pub(crate) use macos::{PlatformWindow, clipboard_get_text, clipboard_set_text, p
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
+mod xkb;
+#[cfg(target_os = "linux")]
 pub(crate) use linux::{PlatformWindow, clipboard_get_text, clipboard_set_text, poll_gamepads};
 
 #[cfg(target_os = "windows")]

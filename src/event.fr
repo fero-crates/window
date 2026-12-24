@@ -57,6 +57,23 @@ pub struct Modifiers {
     pub meta: bool,
 }
 
+impl Modifiers {
+    /// The state after an event of `key`. X11 and Wayland report a modifier key with the state
+    /// from before it was pressed or released.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn after(mut self, key: KeyCode, state: ElementState) -> Modifiers {
+        let held = state == ElementState::Pressed;
+        match key {
+            KeyCode::ShiftLeft | KeyCode::ShiftRight => self.shift = held,
+            KeyCode::ControlLeft | KeyCode::ControlRight => self.ctrl = held,
+            KeyCode::AltLeft => self.alt = held,
+            KeyCode::MetaLeft | KeyCode::MetaRight => self.meta = held,
+            _ => {}
+        }
+        self
+    }
+}
+
 /// Physical/virtual keyboard key code.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum KeyCode {
@@ -186,6 +203,22 @@ pub enum KeyCode {
     PageUp,
     /// Page down key.
     PageDown,
+    /// Left Shift key.
+    ShiftLeft,
+    /// Right Shift key.
+    ShiftRight,
+    /// Left Control key.
+    ControlLeft,
+    /// Right Control key.
+    ControlRight,
+    /// Left Alt / Option key.
+    AltLeft,
+    /// Right Alt / Option / AltGr key.
+    AltRight,
+    /// Left Super / Command / Windows key.
+    MetaLeft,
+    /// Right Super / Command / Windows key.
+    MetaRight,
     /// Unmapped OS-specific virtual keycode.
     Unknown(u32),
 }

@@ -9,7 +9,7 @@ Cross-platform native window creation, event polling, and raw graphics surface h
   - **Linux**: Dynamic X11 (`libX11.so.6`) and pure Wayland (`libwayland-client.so.0` + `xdg-shell` `xdg_wm_base` / `xdg_surface` / `xdg_toplevel`).
   - **Windows**: Native Win32 (`user32` / `kernel32`).
   - **Web (`js-wasm32`)**: Browser HTML `<canvas>` via `std::js` with Pointer Lock support.
-- **Game & app input**: Non-blocking `poll_events()`, blocking `wait_event()`, keyboard/mouse/scroll/focus/resize events, cursor visibility, cursor grab (`set_cursor_grab`), raw relative `MouseMotion`, system clipboard (`Clipboard::get_text`/`Clipboard::set_text`), file drag-and-drop (`HoveredFile`/`DroppedFile`), IME composition (`ImeEvent`, `set_ime_allowed`, `set_ime_cursor_area`), and native gamepads (`GamepadState::connected` via GameController / XInput / Linux `/dev/input/js*` / Web Gamepad API).
+- **Game & app input**: Non-blocking `poll_events()`, blocking `wait_event()`, keyboard/mouse/scroll/focus/resize events, typed text for the active keyboard layout (`CharInput`, on Linux through the X input method or `libxkbcommon`), cursor visibility, cursor grab (`set_cursor_grab`), raw relative `MouseMotion`, system clipboard (`Clipboard::get_text`/`Clipboard::set_text`), file drag-and-drop (`HoveredFile`/`DroppedFile`), IME composition (`ImeEvent`, `set_ime_allowed`, `set_ime_cursor_area`), and native gamepads (`GamepadState::connected` via GameController / XInput / Linux `/dev/input/js*` / Web Gamepad API).
 - **Decoupled graphics integration**: Exposes `RawWindowHandle` (`AppKit`, `Xlib`, `Wayland`, `Win32`, `WebCanvas`) for zero-coupling integration with `gpu`.
 
 ## Quick Start
