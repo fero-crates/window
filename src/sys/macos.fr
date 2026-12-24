@@ -1477,7 +1477,10 @@ mod tests {
     fn translate(ty: u32, code: u16, flags: u64) -> Vec<Event> {
         let mut out = Vec::new();
         unsafe {
+            // Without a call into AppKit the framework is not loaded.
+            let _ = NSApplicationLoad();
             let _pool = AutoreleasePool::new();
+            assert!(!cls(b"NSEvent\0").is_null());
             let cg = CGEventCreateKeyboardEvent(ptr::null_mut(), code, ty != 11);
             assert!(!cg.is_null());
             CGEventSetType(cg, ty);
