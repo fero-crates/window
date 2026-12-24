@@ -1180,12 +1180,38 @@ unsafe fn wl_state<'a>(data: *mut u8) -> &'a mut WaylandState {
     &mut *(data as *mut WaylandState)
 }
 
+/// Lets go of the pointer and everything made from it.
+unsafe fn wl_drop_pointer(st: &mut WaylandState) {
+    for obj in [st.locked_pointer, st.relative_pointer] {
+        if !obj.is_null() {
+            (st.marshal_array)(obj, 0, ptr::null_mut()); // destroy
+            (st.proxy_destroy)(obj);
+        }
+    }
+    (st.proxy_destroy)(st.pointer);
+    st.locked_pointer = ptr::null_mut();
+    st.relative_pointer = ptr::null_mut();
+    st.pointer = ptr::null_mut();
+    st.pointer_inside = false;
+}
+
 extern "C" fn wl_seat_capabilities(data: *mut u8, seat: *mut u8, caps: u32) {
     if data.is_null() {
         return;
     }
     unsafe {
         let st = wl_state(data);
+        // A device object is dead once its capability is gone; one plugged in later needs a new
+        // one.
+        if caps & 1 == 0 && !st.pointer.is_null() {
+            wl_drop_pointer(st);
+        }
+        if caps & 2 == 0 && !st.keyboard.is_null() {
+            (st.proxy_destroy)(st.keyboard);
+            st.keyboard = ptr::null_mut();
+            st.mods = 0;
+            st.repeat = None;
+        }
         if caps & 1 != 0 && st.pointer.is_null() && !st.pointer_iface.is_null() {
             let mut args: [u64; 1] = [0];
             st.pointer = (st.marshal_ctor)(seat, 0, args.as_mut_ptr(), st.pointer_iface);
