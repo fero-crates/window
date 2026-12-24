@@ -230,6 +230,8 @@ struct SyncFn2([*const u8; 2]);
 #[repr(transparent)]
 struct SyncFn5([*const u8; 5]);
 #[repr(transparent)]
+struct SyncFn6([*const u8; 6]);
+#[repr(transparent)]
 struct SyncIface8([*const WlInterface; 8]);
 
 unsafe impl Sync for SyncIface1 {}
@@ -238,6 +240,7 @@ unsafe impl Sync for SyncIface4 {}
 unsafe impl Sync for SyncFn1 {}
 unsafe impl Sync for SyncFn2 {}
 unsafe impl Sync for SyncFn5 {}
+unsafe impl Sync for SyncFn6 {}
 unsafe impl Sync for SyncIface8 {}
 
 static NULL_TYPES: SyncIface4 = SyncIface4([ptr::null(), ptr::null(), ptr::null(), ptr::null()]);
@@ -597,6 +600,292 @@ static ZWP_POINTER_CONSTRAINTS_V1_INTERFACE: WlInterface = WlInterface {
     events: ptr::null(),
 };
 
+// ---- text-input-unstable-v3 -------------------------------------------------
+
+static ZWP_TEXT_INPUT_V3_METHODS: [WlMessage; 8] = [
+    WlMessage {
+        name: b"destroy\0".as_ptr(),
+        signature: b"\0".as_ptr(),
+        types: NULL_TYPES8.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"enable\0".as_ptr(),
+        signature: b"\0".as_ptr(),
+        types: NULL_TYPES8.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"disable\0".as_ptr(),
+        signature: b"\0".as_ptr(),
+        types: NULL_TYPES8.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"set_surrounding_text\0".as_ptr(),
+        signature: b"sii\0".as_ptr(),
+        types: NULL_TYPES8.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"set_text_change_cause\0".as_ptr(),
+        signature: b"u\0".as_ptr(),
+        types: NULL_TYPES8.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"set_content_type\0".as_ptr(),
+        signature: b"uu\0".as_ptr(),
+        types: NULL_TYPES8.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"set_cursor_rectangle\0".as_ptr(),
+        signature: b"iiii\0".as_ptr(),
+        types: NULL_TYPES8.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"commit\0".as_ptr(),
+        signature: b"\0".as_ptr(),
+        types: NULL_TYPES8.0.as_ptr(),
+    },
+];
+
+static ZWP_TEXT_INPUT_V3_EVENTS: [WlMessage; 6] = [
+    WlMessage {
+        name: b"enter\0".as_ptr(),
+        signature: b"o\0".as_ptr(),
+        types: NULL_TYPES8.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"leave\0".as_ptr(),
+        signature: b"o\0".as_ptr(),
+        types: NULL_TYPES8.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"preedit_string\0".as_ptr(),
+        signature: b"?sii\0".as_ptr(),
+        types: NULL_TYPES8.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"commit_string\0".as_ptr(),
+        signature: b"?s\0".as_ptr(),
+        types: NULL_TYPES8.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"delete_surrounding_text\0".as_ptr(),
+        signature: b"uu\0".as_ptr(),
+        types: NULL_TYPES8.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"done\0".as_ptr(),
+        signature: b"u\0".as_ptr(),
+        types: NULL_TYPES8.0.as_ptr(),
+    },
+];
+
+static ZWP_TEXT_INPUT_V3_INTERFACE: WlInterface = WlInterface {
+    name: b"zwp_text_input_v3\0".as_ptr(),
+    version: 1,
+    method_count: 8,
+    methods: ZWP_TEXT_INPUT_V3_METHODS.as_ptr(),
+    event_count: 6,
+    events: ZWP_TEXT_INPUT_V3_EVENTS.as_ptr(),
+};
+
+static ZWP_GET_TEXT_INPUT_TYPES: SyncIface2 = SyncIface2([
+    &ZWP_TEXT_INPUT_V3_INTERFACE as *const WlInterface,
+    ptr::null(),
+]);
+
+static ZWP_TEXT_INPUT_MANAGER_V3_METHODS: [WlMessage; 2] = [
+    WlMessage {
+        name: b"destroy\0".as_ptr(),
+        signature: b"\0".as_ptr(),
+        types: NULL_TYPES8.0.as_ptr(),
+    },
+    WlMessage {
+        name: b"get_text_input\0".as_ptr(),
+        signature: b"no\0".as_ptr(),
+        types: ZWP_GET_TEXT_INPUT_TYPES.0.as_ptr(),
+    },
+];
+
+static ZWP_TEXT_INPUT_MANAGER_V3_INTERFACE: WlInterface = WlInterface {
+    name: b"zwp_text_input_manager_v3\0".as_ptr(),
+    version: 1,
+    method_count: 2,
+    methods: ZWP_TEXT_INPUT_MANAGER_V3_METHODS.as_ptr(),
+    event_count: 0,
+    events: ptr::null(),
+};
+
+/// What an input method has sent since the last `done` event.
+#[derive(Default)]
+struct PendingText {
+    /// Text in progress with the byte range of the cursor, negative if hidden.
+    preedit: Option<(String, i32, i32)>,
+    commit: Option<String>,
+}
+
+/// The input method of the desktop, through `zwp_text_input_v3`.
+struct TextInput {
+    manager: *mut u8,
+    object: *mut u8,
+    /// Whether the window has the input focus.
+    entered: bool,
+    allowed: bool,
+    /// Cursor area in logical pixels.
+    area: Option<(i32, i32, i32, i32)>,
+    pending: PendingText,
+    /// Whether text in progress was reported and not finished yet.
+    composing: bool,
+}
+
+/// Creates the text input once the compositor has announced both the manager and the seat.
+unsafe fn wl_create_text_input(st: &mut WaylandState, data: *mut u8) {
+    if st.text.manager.is_null() || st.seat.is_null() || !st.text.object.is_null() {
+        return;
+    }
+    let mut args: [u64; 2] = [0, st.seat as usize as u64];
+    st.text.object = (st.marshal_ctor)(
+        st.text.manager,
+        1,
+        args.as_mut_ptr(),
+        &ZWP_TEXT_INPUT_V3_INTERFACE as *const WlInterface,
+    );
+    if !st.text.object.is_null() {
+        let _ = (st.add_listener)(st.text.object, TEXT_INPUT_LISTENER.0.as_ptr(), data);
+    }
+}
+
+/// Tells the input method whether the window takes text, and where its cursor is.
+unsafe fn wl_update_text_input(st: &WaylandState, enable: bool) {
+    let object = st.text.object;
+    if object.is_null() || !st.text.entered {
+        return;
+    }
+    if st.text.allowed {
+        if enable {
+            (st.marshal_array)(object, 1, ptr::null_mut());
+            let mut kind: [u64; 2] = [0, 0]; // no hints, normal text
+            (st.marshal_array)(object, 5, kind.as_mut_ptr());
+        }
+        if let Some((x, y, w, h)) = st.text.area {
+            let mut args: [u64; 4] = [
+                x as u32 as u64,
+                y as u32 as u64,
+                w as u32 as u64,
+                h as u32 as u64,
+            ];
+            (st.marshal_array)(object, 6, args.as_mut_ptr());
+        }
+    } else {
+        (st.marshal_array)(object, 2, ptr::null_mut());
+    }
+    (st.marshal_array)(object, 7, ptr::null_mut()); // commit
+}
+
+/// Drops the text in progress.
+fn wl_clear_preedit(st: &mut WaylandState) {
+    st.text.pending = PendingText::default();
+    if std::mem::take(&mut st.text.composing) {
+        st.events
+            .push(Event::Ime(ImeEvent::Preedit(String::new(), None)));
+    }
+}
+
+unsafe fn wl_string(s: *const u8) -> Option<String> {
+    if s.is_null() {
+        None
+    } else {
+        Some(CStr::from_ptr(s).to_string_lossy().into_owned())
+    }
+}
+
+extern "C" fn text_input_enter(data: *mut u8, _t: *mut u8, _surface: *mut u8) {
+    if data.is_null() {
+        return;
+    }
+    unsafe {
+        let st = wl_state(data);
+        st.text.entered = true;
+        if st.text.allowed {
+            wl_update_text_input(st, true);
+            st.events.push(Event::Ime(ImeEvent::Enabled));
+        }
+    }
+}
+
+extern "C" fn text_input_leave(data: *mut u8, _t: *mut u8, _surface: *mut u8) {
+    if data.is_null() {
+        return;
+    }
+    unsafe {
+        let st = wl_state(data);
+        st.text.entered = false;
+        wl_clear_preedit(st);
+        if st.text.allowed {
+            st.events.push(Event::Ime(ImeEvent::Disabled));
+        }
+    }
+}
+
+extern "C" fn text_input_preedit(
+    data: *mut u8,
+    _t: *mut u8,
+    text: *const u8,
+    begin: i32,
+    end: i32,
+) {
+    if data.is_null() {
+        return;
+    }
+    unsafe {
+        wl_state(data).text.pending.preedit = wl_string(text).map(|s| (s, begin, end));
+    }
+}
+
+extern "C" fn text_input_commit(data: *mut u8, _t: *mut u8, text: *const u8) {
+    if data.is_null() {
+        return;
+    }
+    unsafe {
+        wl_state(data).text.pending.commit = wl_string(text);
+    }
+}
+
+extern "C" fn text_input_delete_surrounding(_d: *mut u8, _t: *mut u8, _before: u32, _after: u32) {
+    // never sent: the window does not tell the input method the surrounding text
+}
+
+/// Applies what was sent before: the finished text first, then the text in progress.
+extern "C" fn text_input_done(data: *mut u8, _t: *mut u8, _serial: u32) {
+    if data.is_null() {
+        return;
+    }
+    unsafe {
+        let st = wl_state(data);
+        let PendingText { preedit, commit } = std::mem::take(&mut st.text.pending);
+        if !st.text.allowed {
+            return;
+        }
+        let was_composing = st.text.composing;
+        let commit = commit.filter(|s| !s.is_empty());
+        let preedit = preedit.filter(|(s, _, _)| !s.is_empty());
+        st.text.composing = preedit.is_some();
+        if was_composing && commit.is_none() && preedit.is_none() {
+            st.events
+                .push(Event::Ime(ImeEvent::Preedit(String::new(), None)));
+        }
+        if let Some(s) = commit {
+            st.events.push(Event::Ime(ImeEvent::Commit(s)));
+        }
+        if let Some((s, begin, end)) = preedit {
+            let cursor = if begin < 0 || end < 0 {
+                None
+            } else {
+                Some((begin as usize, end as usize))
+            };
+            st.events.push(Event::Ime(ImeEvent::Preedit(s, cursor)));
+        }
+    }
+}
+
 /// zwp_pointer_constraints_v1.lifetime.persistent: the lock survives focus changes.
 const ZWP_CONSTRAINT_LIFETIME_PERSISTENT: u64 = 2;
 
@@ -635,6 +924,7 @@ struct WaylandState {
     xkb: Option<super::xkb::Xkb>,
     /// The held key and when it repeats next; Wayland leaves this to the client.
     repeat: Option<(u32, Instant)>,
+    text: TextInput,
     /// Input events produced by the listeners, drained by `poll_events`.
     events: Vec<Event>,
     // ---- cursor ----
@@ -857,6 +1147,14 @@ fn wl_modifiers(mods: u32) -> Modifiers {
     }
 }
 
+static TEXT_INPUT_LISTENER: SyncFn6 = SyncFn6([
+    text_input_enter as *const u8,
+    text_input_leave as *const u8,
+    text_input_preedit as *const u8,
+    text_input_commit as *const u8,
+    text_input_delete_surrounding as *const u8,
+    text_input_done as *const u8,
+]);
 static SEAT_LISTENER: SyncFn1 = SyncFn1([wl_seat_capabilities as *const u8]);
 static POINTER_LISTENER: SyncFn5 = SyncFn5([
     wl_pointer_enter as *const u8,
@@ -1212,6 +1510,17 @@ extern "C" fn wl_registry_global(
             if !st.seat.is_null() {
                 let _ = (st.add_listener)(st.seat, SEAT_LISTENER.0.as_ptr(), data);
             }
+            wl_create_text_input(st, data);
+        } else if iname == "zwp_text_input_manager_v3" && st.text.manager.is_null() {
+            let mut args: [u64; 4] = [name as u64, iface as usize as u64, 1, 0];
+            st.text.manager = (st.marshal_ctor_ver)(
+                registry,
+                0,
+                args.as_mut_ptr(),
+                &ZWP_TEXT_INPUT_MANAGER_V3_INTERFACE as *const WlInterface,
+                1,
+            );
+            wl_create_text_input(st, data);
         } else if iname == "wl_shm" && st.shm.is_null() && !st.shm_iface.is_null() {
             let mut args: [u64; 4] = [name as u64, iface as usize as u64, 1, 0];
             st.shm = (st.marshal_ctor_ver)(registry, 0, args.as_mut_ptr(), st.shm_iface, 1);
@@ -1389,6 +1698,12 @@ type FnXutf8LookupString = extern "C" fn(*mut u8, *mut u8, *mut u8, i32, *mut u6
 type FnXFilterEvent = extern "C" fn(*mut u8, u64) -> i32;
 type FnXic = extern "C" fn(*mut u8);
 
+#[repr(C)]
+struct XPoint {
+    x: i16,
+    y: i16,
+}
+
 /// The connection to the input method of the desktop: dead keys, compose key and IMEs.
 struct X11Input {
     im: *mut u8,
@@ -1398,13 +1713,16 @@ struct X11Input {
     focus: FnXic,
     unfocus: FnXic,
     destroy: FnXic,
+    nested_list: extern "C" fn(i32, *const u8, *const XPoint, *mut u8) -> *mut u8,
+    set_values: extern "C" fn(*mut u8, *const u8, *mut u8, *mut u8) -> *mut u8,
+    free: extern "C" fn(*mut u8) -> i32,
     close: extern "C" fn(*mut u8) -> i32,
 }
 
 impl X11Input {
     /// Returns `None` if there is no input method, not even the built-in one of Xlib.
     unsafe fn open(lib: *mut u8, display: *mut u8, window: u64) -> Option<X11Input> {
-        let names: [&[u8]; 9] = [
+        let names: [&[u8]; 12] = [
             b"XSetLocaleModifiers\0",
             b"XOpenIM\0",
             b"XCreateIC\0",
@@ -1414,8 +1732,11 @@ impl X11Input {
             b"XUnsetICFocus\0",
             b"XDestroyIC\0",
             b"XCloseIM\0",
+            b"XVaCreateNestedList\0",
+            b"XSetICValues\0",
+            b"XFree\0",
         ];
-        let mut f = [ptr::null_mut::<u8>(); 9];
+        let mut f = [ptr::null_mut::<u8>(); 12];
         for (slot, name) in f.iter_mut().zip(names.iter()) {
             *slot = dlsym(lib, name.as_ptr());
             if slot.is_null() {
@@ -1462,7 +1783,34 @@ impl X11Input {
             unfocus: transmute(f[6]),
             destroy: transmute(f[7]),
             close,
+            nested_list: transmute(f[9]),
+            set_values: transmute(f[10]),
+            free: transmute(f[11]),
         })
+    }
+
+    /// Moves the window of the input method to a point below the text cursor.
+    fn set_spot(&self, x: i32, y: i32) {
+        let clamp = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        let spot = XPoint {
+            x: clamp(x),
+            y: clamp(y),
+        };
+        let list = (self.nested_list)(
+            0,
+            b"spotLocation\0".as_ptr(),
+            &spot as *const XPoint,
+            ptr::null_mut(),
+        );
+        if !list.is_null() {
+            let _ = (self.set_values)(
+                self.ic,
+                b"preeditAttributes\0".as_ptr(),
+                list,
+                ptr::null_mut(),
+            );
+            let _ = (self.free)(list);
+        }
     }
 
     /// The text of a key press, or what the input method committed.
@@ -1642,6 +1990,15 @@ unsafe fn try_open_wayland(attrs: &WindowAttributes) -> Option<LinuxBackend> {
         mods: 0,
         xkb: super::xkb::Xkb::open(),
         repeat: None,
+        text: TextInput {
+            manager: ptr::null_mut(),
+            object: ptr::null_mut(),
+            entered: false,
+            allowed: true,
+            area: None,
+            pending: PendingText::default(),
+            composing: false,
+        },
         events: Vec::new(),
         cursor_visible: true,
         cursor_name: b"left_ptr\0",
@@ -2295,7 +2652,33 @@ impl PlatformWindow {
     }
 
     pub(crate) fn set_ime_allowed(&mut self, allowed: bool) {
+        if self.ime_allowed == allowed {
+            return;
+        }
         self.ime_allowed = allowed;
+        match &self.backend {
+            LinuxBackend::Wayland {
+                display,
+                state,
+                flush,
+                ..
+            } => unsafe {
+                let st = &mut **state;
+                st.text.allowed = allowed;
+                wl_clear_preedit(st);
+                wl_update_text_input(st, true);
+                let _ = flush(*display);
+            },
+            LinuxBackend::X11 { input, .. } => {
+                if let Some(i) = input {
+                    if allowed && self.focused {
+                        (i.focus)(i.ic);
+                    } else {
+                        (i.unfocus)(i.ic);
+                    }
+                }
+            }
+        }
         self.pending_events.push(Event::Ime(if allowed {
             ImeEvent::Enabled
         } else {
@@ -2303,7 +2686,31 @@ impl PlatformWindow {
         }));
     }
 
-    pub(crate) fn set_ime_cursor_area(&mut self, _x: i32, _y: i32, _width: u32, _height: u32) {}
+    pub(crate) fn set_ime_cursor_area(&mut self, x: i32, y: i32, width: u32, height: u32) {
+        match &self.backend {
+            LinuxBackend::Wayland {
+                display,
+                state,
+                flush,
+                ..
+            } => unsafe {
+                let st = &mut **state;
+                let area = Some((x, y, width as i32, height as i32));
+                if st.text.area != area {
+                    st.text.area = area;
+                    if st.text.allowed {
+                        wl_update_text_input(st, false);
+                        let _ = flush(*display);
+                    }
+                }
+            },
+            LinuxBackend::X11 { input, .. } => {
+                if let Some(i) = input {
+                    i.set_spot(x, y + height as i32);
+                }
+            }
+        }
+    }
 
     pub(crate) fn is_closed(&self) -> bool {
         self.closed
@@ -2604,6 +3011,8 @@ impl Drop for PlatformWindow {
                     if !state.is_null() {
                         let st = Box::from_raw(*state);
                         for obj in [
+                            st.text.object,
+                            st.text.manager,
                             st.locked_pointer,
                             st.relative_pointer,
                             st.pointer,
@@ -2717,6 +3126,107 @@ mod tests {
             e,
             Event::KeyboardInput { key: KeyCode::KeyA, modifiers: Modifiers { ctrl: true, .. }, .. }
         )));
+    }
+
+    /// Gives a Wayland window a picture; the compositor does not show or focus it before.
+    unsafe fn show(win: &PlatformWindow) {
+        extern "C" {
+            fn memfd_create(name: *const u8, flags: u32) -> i32;
+            fn ftruncate(fd: i32, len: i64) -> i32;
+        }
+        let LinuxBackend::Wayland {
+            lib,
+            state,
+            surface,
+            ..
+        } = &win.backend
+        else {
+            return;
+        };
+        let st = &**state;
+        let (w, h) = (win.width as usize, win.height as usize);
+        let fd = memfd_create(b"window-test\0".as_ptr(), 0);
+        assert!(fd >= 0);
+        assert_eq!(ftruncate(fd, (w * h * 4) as i64), 0);
+        let pool_iface = dlsym(*lib, b"wl_shm_pool_interface\0".as_ptr()) as *const WlInterface;
+        let buffer_iface = dlsym(*lib, b"wl_buffer_interface\0".as_ptr()) as *const WlInterface;
+        let mut args: [u64; 3] = [0, fd as u64, (w * h * 4) as u64];
+        let pool = (st.marshal_ctor)(st.shm, 0, args.as_mut_ptr(), pool_iface);
+        assert!(!pool.is_null());
+        // offset, width, height, stride, XRGB8888
+        let mut args: [u64; 6] = [0, 0, w as u64, h as u64, (w * 4) as u64, 1];
+        let buffer = (st.marshal_ctor)(pool, 0, args.as_mut_ptr(), buffer_iface);
+        assert!(!buffer.is_null());
+        let mut attach: [u64; 3] = [buffer as usize as u64, 0, 0];
+        (st.marshal_array)(*surface, 1, attach.as_mut_ptr());
+        let mut damage: [u64; 4] = [0, 0, w as u64, h as u64];
+        (st.marshal_array)(*surface, 2, damage.as_mut_ptr());
+        (st.marshal_array)(*surface, 6, ptr::null_mut());
+    }
+
+    /// Types with a real input method. `tests/ime.sh` starts a desktop with one and sets
+    /// `FERO_WINDOW_IME_TYPE` to the command which presses the keys.
+    #[test]
+    fn input_method_types_chinese() {
+        let Ok(command) = std::env::var("FERO_WINDOW_IME_TYPE") else {
+            return;
+        };
+        let attrs = WindowAttributes::default().with_title("window-ime-test");
+        let mut win = PlatformWindow::new(&attrs).unwrap();
+        let wayland = matches!(win.backend, LinuxBackend::Wayland { .. });
+        let poll = |win: &mut PlatformWindow, millis: u64, done: &dyn Fn(&[Event]) -> bool| {
+            let end = Instant::now() + Duration::from_millis(millis);
+            let mut events = Vec::new();
+            while Instant::now() < end && !done(&events) {
+                events.extend(win.poll_events());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            events
+        };
+        let _ = poll(&mut win, 500, &|_| false);
+        unsafe {
+            show(&win);
+        }
+        win.set_ime_cursor_area(100, 120, 2, 20);
+        let _ = poll(&mut win, 2000, &|_| false);
+        let press = || {
+            let command = command.clone();
+            std::thread::spawn(move || {
+                let out =
+                    std::task::block_on(Command::new("sh").args(["-c", command.as_str()]).output())
+                        .unwrap();
+                eprintln!("{}", String::from_utf8_lossy(&out.stderr));
+                assert!(out.status.success(), "the keys were pressed");
+            })
+        };
+
+        let keys = press();
+        let events = poll(&mut win, 15000, &|e| {
+            e.iter()
+                .any(|e| matches!(e, Event::Ime(ImeEvent::Commit(_))))
+        });
+        keys.join().unwrap();
+        eprintln!("{events:?}");
+        assert!(
+            events.contains(&Event::Ime(ImeEvent::Commit("你好".to_string()))),
+            "the input method finished the text"
+        );
+        assert_eq!(typed(&events), "", "the letters are not typed as well");
+        if wayland {
+            assert!(events.iter().any(|e| matches!(
+                e,
+                Event::Ime(ImeEvent::Preedit(s, _)) if s.starts_with("ni") || s.contains('你')
+            )));
+        }
+
+        // Without the input method the same keys type letters.
+        win.set_ime_allowed(false);
+        let _ = poll(&mut win, 500, &|_| false);
+        let keys = press();
+        let events = poll(&mut win, 15000, &|e| typed(e).ends_with(' '));
+        keys.join().unwrap();
+        eprintln!("{events:?}");
+        assert_eq!(typed(&events), "nihao ");
     }
 
     /// Sends real key presses and wheel steps through the XTest extension, if it is installed.

@@ -51,6 +51,14 @@ jobs:
         if: runner.os != 'Linux'
         run: fero test --check -D warnings
 
+      - name: Type with an input method (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y --no-install-recommends dbus sway wtype xdotool \
+            fcitx5 fcitx5-chinese-addons fcitx5-frontend-all
+          tests/ime.sh wayland
+          tests/ime.sh x11
+
       - name: Check documentation
         run: |
           fero doc --no-deps --all-features -D warnings
