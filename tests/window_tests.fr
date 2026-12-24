@@ -1,7 +1,6 @@
 use window::{
-    ElementState, Event, GamepadAxis, GamepadButton, GamepadEvent, GamepadId, GamepadState,
-    ImeEvent, KeyCode, Modifiers, MouseButton, Window, WindowAttributes, WindowError,
-    connected_gamepads,
+    Clipboard, ElementState, Event, GamepadAxis, GamepadButton, GamepadEvent, GamepadId,
+    GamepadState, ImeEvent, KeyCode, Modifiers, MouseButton, Window, WindowAttributes, WindowError,
 };
 
 #[test]
@@ -123,16 +122,16 @@ fn file_drop_ime_and_gamepad_types() {
     assert_ne!(gp_ev, gp_ax);
 
     // Polling connected gamepads must never panic even when no controller is plugged in.
-    let _pads = connected_gamepads();
+    let _pads = GamepadState::connected();
 }
 
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_clipboard_roundtrip_preserves_contents() {
-    let original = window::clipboard_get_text().unwrap_or_default();
+    let original = Clipboard::get_text().unwrap_or_default();
     let probe = "fero-window-clipboard-test-你好";
-    window::clipboard_set_text(probe).unwrap();
-    let got = window::clipboard_get_text().unwrap();
-    let _ = window::clipboard_set_text(&original);
+    Clipboard::set_text(probe).unwrap();
+    let got = Clipboard::get_text().unwrap();
+    let _ = Clipboard::set_text(&original);
     assert_eq!(got, probe);
 }

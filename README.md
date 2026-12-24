@@ -9,18 +9,27 @@ Cross-platform native window creation, event polling, and raw graphics surface h
   - **Linux**: Dynamic X11 (`libX11.so.6`) and pure Wayland (`libwayland-client.so.0` + `xdg-shell` `xdg_wm_base` / `xdg_surface` / `xdg_toplevel`).
   - **Windows**: Native Win32 (`user32` / `kernel32`).
   - **Web (`js-wasm32`)**: Browser HTML `<canvas>` via `std::js` with Pointer Lock support.
-- **Game & app input**: Non-blocking `poll_events()`, blocking `wait_event()`, keyboard/mouse/scroll/focus/resize events, cursor visibility, cursor grab (`set_cursor_grab`), raw relative `MouseMotion`, system clipboard (`clipboard_get_text`/`clipboard_set_text`), file drag-and-drop (`HoveredFile`/`DroppedFile`), IME composition (`ImeEvent`, `set_ime_allowed`, `set_ime_cursor_area`), and native gamepads (`connected_gamepads` via GameController / XInput / Linux `/dev/input/js*` / Web Gamepad API).
+- **Game & app input**: Non-blocking `poll_events()`, blocking `wait_event()`, keyboard/mouse/scroll/focus/resize events, cursor visibility, cursor grab (`set_cursor_grab`), raw relative `MouseMotion`, system clipboard (`Clipboard::get_text`/`Clipboard::set_text`), file drag-and-drop (`HoveredFile`/`DroppedFile`), IME composition (`ImeEvent`, `set_ime_allowed`, `set_ime_cursor_area`), and native gamepads (`GamepadState::connected` via GameController / XInput / Linux `/dev/input/js*` / Web Gamepad API).
 - **Decoupled graphics integration**: Exposes `RawWindowHandle` (`AppKit`, `Xlib`, `Wayland`, `Win32`, `WebCanvas`) for zero-coupling integration with `gpu`.
 
 ## Quick Start
 
 ```fero
-use window::{WindowAttributes};
+use window::{Event, Window, WindowAttributes};
 
-let attrs = WindowAttributes::default()
-    .with_title("Hello Fero")
-    .with_inner_size(800, 600);
-assert_eq!(attrs.width, 800);
+fn main() -> window::WindowResult<()> {
+    let attrs = WindowAttributes::default()
+        .with_title("Hello Fero")
+        .with_inner_size(800, 600);
+    let mut win = Window::new(attrs)?;
+
+    while let Some(event) = win.wait_event() {
+        if matches!(event, Event::CloseRequested) {
+            break;
+        }
+    }
+    Ok(())
+}
 ```
 
 ## License

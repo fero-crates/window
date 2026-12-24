@@ -442,8 +442,10 @@ static ZWP_RELATIVE_POINTER_V1_INTERFACE: WlInterface = WlInterface {
     events: ZWP_RELATIVE_POINTER_V1_EVENTS.as_ptr(),
 };
 
-static ZWP_GET_RELATIVE_POINTER_TYPES: SyncIface2 =
-    SyncIface2([&ZWP_RELATIVE_POINTER_V1_INTERFACE as *const WlInterface, ptr::null()]);
+static ZWP_GET_RELATIVE_POINTER_TYPES: SyncIface2 = SyncIface2([
+    &ZWP_RELATIVE_POINTER_V1_INTERFACE as *const WlInterface,
+    ptr::null(),
+]);
 
 static ZWP_RELATIVE_POINTER_MANAGER_V1_METHODS: [WlMessage; 2] = [
     WlMessage {
@@ -781,7 +783,11 @@ unsafe fn wl_apply_grab(st: &mut WaylandState) {
                 &ZWP_RELATIVE_POINTER_V1_INTERFACE as *const WlInterface,
             );
             if !st.relative_pointer.is_null() {
-                let _ = (st.add_listener)(st.relative_pointer, RELATIVE_POINTER_LISTENER.0.as_ptr(), data);
+                let _ = (st.add_listener)(
+                    st.relative_pointer,
+                    RELATIVE_POINTER_LISTENER.0.as_ptr(),
+                    data,
+                );
             }
         }
         if st.locked_pointer.is_null() {
@@ -799,7 +805,8 @@ unsafe fn wl_apply_grab(st: &mut WaylandState) {
                 &ZWP_LOCKED_POINTER_V1_INTERFACE as *const WlInterface,
             );
             if !st.locked_pointer.is_null() {
-                let _ = (st.add_listener)(st.locked_pointer, LOCKED_POINTER_LISTENER.0.as_ptr(), data);
+                let _ =
+                    (st.add_listener)(st.locked_pointer, LOCKED_POINTER_LISTENER.0.as_ptr(), data);
             }
         }
     } else if !st.locked_pointer.is_null() {
@@ -868,7 +875,14 @@ extern "C" fn wl_seat_capabilities(data: *mut u8, seat: *mut u8, caps: u32) {
     }
 }
 
-extern "C" fn wl_pointer_enter(data: *mut u8, _p: *mut u8, serial: u32, _surface: *mut u8, sx: i32, sy: i32) {
+extern "C" fn wl_pointer_enter(
+    data: *mut u8,
+    _p: *mut u8,
+    serial: u32,
+    _surface: *mut u8,
+    sx: i32,
+    sy: i32,
+) {
     if data.is_null() {
         return;
     }
@@ -915,7 +929,14 @@ extern "C" fn wl_pointer_motion(data: *mut u8, _p: *mut u8, _time: u32, sx: i32,
     }
 }
 
-extern "C" fn wl_pointer_button(data: *mut u8, _p: *mut u8, _serial: u32, _time: u32, button: u32, state: u32) {
+extern "C" fn wl_pointer_button(
+    data: *mut u8,
+    _p: *mut u8,
+    _serial: u32,
+    _time: u32,
+    button: u32,
+    state: u32,
+) {
     if data.is_null() {
         return;
     }
@@ -967,7 +988,13 @@ extern "C" fn wl_keyboard_keymap(_data: *mut u8, _k: *mut u8, _format: u32, fd: 
     }
 }
 
-extern "C" fn wl_keyboard_enter(data: *mut u8, _k: *mut u8, _serial: u32, _surface: *mut u8, _keys: *mut u8) {
+extern "C" fn wl_keyboard_enter(
+    data: *mut u8,
+    _k: *mut u8,
+    _serial: u32,
+    _surface: *mut u8,
+    _keys: *mut u8,
+) {
     if data.is_null() {
         return;
     }
@@ -987,7 +1014,14 @@ extern "C" fn wl_keyboard_leave(data: *mut u8, _k: *mut u8, _serial: u32, _surfa
     }
 }
 
-extern "C" fn wl_keyboard_key(data: *mut u8, _k: *mut u8, _serial: u32, _time: u32, key: u32, state: u32) {
+extern "C" fn wl_keyboard_key(
+    data: *mut u8,
+    _k: *mut u8,
+    _serial: u32,
+    _time: u32,
+    key: u32,
+    state: u32,
+) {
     if data.is_null() {
         return;
     }
@@ -1392,9 +1426,21 @@ unsafe fn try_open_wayland(attrs: &WindowAttributes) -> Option<LinuxBackend> {
             let get_fd: FnWlDisplayFd = transmute(get_fd_p);
             get_fd(display)
         },
-        prepare_read: if prep_p.is_null() { None } else { Some(transmute(prep_p)) },
-        read_events: if read_p.is_null() { None } else { Some(transmute(read_p)) },
-        cancel_read: if cancel_p.is_null() { None } else { Some(transmute(cancel_p)) },
+        prepare_read: if prep_p.is_null() {
+            None
+        } else {
+            Some(transmute(prep_p))
+        },
+        read_events: if read_p.is_null() {
+            None
+        } else {
+            Some(transmute(read_p))
+        },
+        cancel_read: if cancel_p.is_null() {
+            None
+        } else {
+            Some(transmute(cancel_p))
+        },
     }));
 
     // wl_display::get_registry (opcode 1)

@@ -10,15 +10,23 @@
 //!
 //! # Examples
 //!
-//! ```
-//! use window::WindowAttributes;
+//! ```fero,no_run
+//! use window::{Event, Window, WindowAttributes};
 //!
-//! let attrs = WindowAttributes::default()
-//!     .with_title("Fero App")
-//!     .with_inner_size(1280, 720)
-//!     .with_resizable(true);
-//! assert_eq!(attrs.width, 1280);
-//! assert_eq!(attrs.height, 720);
+//! fn main() -> window::WindowResult<()> {
+//!     let attrs = WindowAttributes::default()
+//!         .with_title("Fero App")
+//!         .with_inner_size(1280, 720)
+//!         .with_resizable(true);
+//!     let mut win = Window::new(attrs)?;
+//!
+//!     while let Some(event) = win.wait_event() {
+//!         if matches!(event, Event::CloseRequested) {
+//!             break;
+//!         }
+//!     }
+//!     Ok(())
+//! }
 //! ```
 
 #![deny(missing_docs)]
@@ -34,26 +42,37 @@ pub use event::{
 };
 use sys::PlatformWindow;
 
-/// Reads plain UTF-8 text from the OS system clipboard.
-pub fn clipboard_get_text() -> WindowResult<String> {
-    sys::clipboard_get_text()
+/// Access to the OS system clipboard.
+pub struct Clipboard;
+
+impl Clipboard {
+    /// Reads plain UTF-8 text from the OS system clipboard.
+    pub fn get_text() -> WindowResult<String> {
+        sys::clipboard_get_text()
+    }
+
+    /// Writes plain UTF-8 `text` to the OS system clipboard.
+    pub fn set_text(text: &str) -> WindowResult<()> {
+        sys::clipboard_set_text(text)
+    }
 }
 
-/// Writes plain UTF-8 `text` to the OS system clipboard.
-pub fn clipboard_set_text(text: &str) -> WindowResult<()> {
-    sys::clipboard_set_text(text)
-}
+impl GamepadState {
+    /// Returns a snapshot of all currently connected gamepads.
+    ///
+    /// Returns an empty vector when the `gamepad` feature is disabled.
+    #[cfg(feature = "gamepad")]
+    pub fn connected() -> Vec<GamepadState> {
+        sys::poll_gamepads()
+    }
 
-/// Returns a snapshot of all currently connected gamepads.
-#[cfg(feature = "gamepad")]
-pub fn connected_gamepads() -> Vec<GamepadState> {
-    sys::poll_gamepads()
-}
-
-/// Returns a snapshot of all currently connected gamepads (empty when `gamepad` feature is off).
-#[cfg(not(feature = "gamepad"))]
-pub fn connected_gamepads() -> Vec<GamepadState> {
-    Vec::new()
+    /// Returns a snapshot of all currently connected gamepads.
+    ///
+    /// Returns an empty vector when the `gamepad` feature is disabled.
+    #[cfg(not(feature = "gamepad"))]
+    pub fn connected() -> Vec<GamepadState> {
+        Vec::new()
+    }
 }
 
 /// Configuration options for creating a [`Window`].
@@ -271,7 +290,7 @@ impl Window {
 
     /// Returns snapshots of all currently connected gamepads.
     pub fn gamepads(&self) -> Vec<GamepadState> {
-        sys::poll_gamepads()
+        GamepadState::connected()
     }
 
     /// Returns `true` if the window has been closed.

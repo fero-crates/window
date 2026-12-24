@@ -1,6 +1,6 @@
 [package]
 name = "window"
-version = "0.1.6"
+version = "0.2.0"
 description = "Cross-platform native window creation, input events, and raw graphics handles for Fero"
 license = "MIT"
 repository = "https://github.com/fero-crates/window"
