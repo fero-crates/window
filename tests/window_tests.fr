@@ -1,6 +1,6 @@
 use window::{
-    Clipboard, ElementState, Event, GamepadAxis, GamepadButton, GamepadEvent, GamepadId,
-    GamepadState, ImeEvent, KeyCode, Modifiers, MouseButton, Window, WindowAttributes, WindowError,
+    ElementState, Event, GamepadAxis, GamepadButton, GamepadEvent, GamepadId, GamepadState,
+    ImeEvent, KeyCode, Modifiers, MouseButton, Window, WindowAttributes, WindowError,
 };
 
 #[test]
@@ -128,11 +128,11 @@ fn file_drop_ime_and_gamepad_types() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_clipboard_roundtrip_preserves_contents() {
-    let original = Clipboard::get_text().unwrap_or_default();
+    let original = window::Clipboard::get_text().unwrap_or_default();
     let probe = "fero-window-clipboard-test-你好";
-    Clipboard::set_text(probe).unwrap();
-    let got = Clipboard::get_text().unwrap();
-    let _ = Clipboard::set_text(&original);
+    window::Clipboard::set_text(probe).unwrap();
+    let got = window::Clipboard::get_text().unwrap();
+    let _ = window::Clipboard::set_text(&original);
     assert_eq!(got, probe);
 }
 
