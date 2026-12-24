@@ -1,0 +1,264 @@
+//! Text of key presses on Wayland, from `libxkbcommon`.
+//!
+//! The compositor sends the keyboard layout and the state of the modifiers; turning a key into
+//! characters, including dead keys and the compose key, is up to the client.
+
+use std::{ffi::CString, mem::transmute, ptr};
+
+extern "C" {
+    fn dlopen(filename: *const u8, flags: i32) -> *mut u8;
+    fn dlsym(handle: *mut u8, symbol: *const u8) -> *mut u8;
+    fn dlclose(handle: *mut u8) -> i32;
+    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
+    fn munmap(addr: *mut u8, len: usize) -> i32;
+}
+
+type FnNew = extern "C" fn(i32) -> *mut u8;
+type FnFree = extern "C" fn(*mut u8);
+type FnKeymapNew = extern "C" fn(*mut u8, *const u8, i32, i32) -> *mut u8;
+type FnFrom = extern "C" fn(*mut u8) -> *mut u8;
+type FnUpdateMask = extern "C" fn(*mut u8, u32, u32, u32, u32, u32, u32) -> i32;
+type FnKeyText = extern "C" fn(*mut u8, u32, *mut u8, usize) -> i32;
+type FnKeyQuery = extern "C" fn(*mut u8, u32) -> i32;
+type FnTableNew = extern "C" fn(*mut u8, *const u8, i32) -> *mut u8;
+type FnComposeNew = extern "C" fn(*mut u8, i32) -> *mut u8;
+type FnQuery = extern "C" fn(*mut u8) -> i32;
+type FnComposeText = extern "C" fn(*mut u8, *mut u8, usize) -> i32;
+
+/// xkb numbers keys 8 higher than evdev, like X11.
+const KEY_OFFSET: u32 = 8;
+const COMPOSING: i32 = 1;
+const COMPOSED: i32 = 2;
+const CANCELLED: i32 = 3;
+
+pub(crate) struct Xkb {
+    lib: *mut u8,
+    context: *mut u8,
+    keymap: *mut u8,
+    state: *mut u8,
+    /// Null where the locale has no compose table.
+    compose: *mut u8,
+    context_unref: FnFree,
+    keymap_unref: FnFree,
+    state_unref: FnFree,
+    compose_unref: FnFree,
+    keymap_new: FnKeymapNew,
+    state_new: FnFrom,
+    update_mask: FnUpdateMask,
+    key_text: FnKeyText,
+    key_sym: FnKeyQuery,
+    key_repeats: FnKeyQuery,
+    compose_feed: FnKeyQuery,
+    compose_status: FnQuery,
+    compose_text: FnComposeText,
+    compose_reset: FnFree,
+}
+
+impl Xkb {
+    /// Returns `None` if the library is missing; keys then have no text.
+    pub(crate) fn open() -> Option<Xkb> {
+        unsafe {
+            let lib = dlopen(b"libxkbcommon.so.0\0".as_ptr(), 2);
+            if lib.is_null() {
+                return None;
+            }
+            let names: [&[u8]; 18] = [
+                b"xkb_context_new\0",
+                b"xkb_context_unref\0",
+                b"xkb_keymap_new_from_string\0",
+                b"xkb_keymap_unref\0",
+                b"xkb_state_new\0",
+                b"xkb_state_unref\0",
+                b"xkb_state_update_mask\0",
+                b"xkb_state_key_get_utf8\0",
+                b"xkb_state_key_get_one_sym\0",
+                b"xkb_keymap_key_repeats\0",
+                b"xkb_compose_table_new_from_locale\0",
+                b"xkb_compose_table_unref\0",
+                b"xkb_compose_state_new\0",
+                b"xkb_compose_state_unref\0",
+                b"xkb_compose_state_feed\0",
+                b"xkb_compose_state_get_status\0",
+                b"xkb_compose_state_get_utf8\0",
+                b"xkb_compose_state_reset\0",
+            ];
+            let mut f = [ptr::null_mut::<u8>(); 18];
+            for (slot, name) in f.iter_mut().zip(names.iter()) {
+                *slot = dlsym(lib, name.as_ptr());
+                if slot.is_null() {
+                    let _ = dlclose(lib);
+                    return None;
+                }
+            }
+            let context_new: FnNew = transmute(f[0]);
+            let context = context_new(0);
+            if context.is_null() {
+                let _ = dlclose(lib);
+                return None;
+            }
+            let table_new: FnTableNew = transmute(f[10]);
+            let table_unref: FnFree = transmute(f[11]);
+            let compose_new: FnComposeNew = transmute(f[12]);
+            let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
+                .iter()
+                .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+                .unwrap_or_else(|| "C".to_string());
+            let mut compose = ptr::null_mut();
+            if let Ok(name) = CString::new(locale.as_str()) {
+                let table = table_new(context, name.as_ptr(), 0);
+                if !table.is_null() {
+                    compose = compose_new(table, 0);
+                    table_unref(table);
+                }
+            }
+            Some(Xkb {
+                lib,
+                context,
+                keymap: ptr::null_mut(),
+                state: ptr::null_mut(),
+                compose,
+                context_unref: transmute(f[1]),
+                keymap_new: transmute(f[2]),
+                keymap_unref: transmute(f[3]),
+                state_new: transmute(f[4]),
+                state_unref: transmute(f[5]),
+                update_mask: transmute(f[6]),
+                key_text: transmute(f[7]),
+                key_sym: transmute(f[8]),
+                key_repeats: transmute(f[9]),
+                compose_unref: transmute(f[13]),
+                compose_feed: transmute(f[14]),
+                compose_status: transmute(f[15]),
+                compose_text: transmute(f[16]),
+                compose_reset: transmute(f[17]),
+            })
+        }
+    }
+
+    /// Takes the layout from the shared memory in `fd`, which stays open.
+    pub(crate) fn load_fd(&mut self, fd: i32, size: usize) {
+        unsafe {
+            // PROT_READ, MAP_PRIVATE
+            let map = mmap(ptr::null_mut(), size, 1, 2, fd, 0);
+            if map as usize == usize::MAX {
+                return;
+            }
+            self.load(map as *const u8);
+            let _ = munmap(map, size);
+        }
+    }
+
+    /// Takes a layout as null-terminated xkb text.
+    fn load(&mut self, text: *const u8) {
+        let keymap = (self.keymap_new)(self.context, text, 1, 0);
+        if keymap.is_null() {
+            return;
+        }
+        self.unload();
+        self.keymap = keymap;
+        self.state = (self.state_new)(keymap);
+    }
+
+    fn unload(&mut self) {
+        if !self.state.is_null() {
+            (self.state_unref)(self.state);
+            self.state = ptr::null_mut();
+        }
+        if !self.keymap.is_null() {
+            (self.keymap_unref)(self.keymap);
+            self.keymap = ptr::null_mut();
+        }
+    }
+
+    pub(crate) fn set_modifiers(&mut self, depressed: u32, latched: u32, locked: u32, group: u32) {
+        if !self.state.is_null() {
+            let _ = (self.update_mask)(self.state, depressed, latched, locked, 0, 0, group);
+        }
+    }
+
+    pub(crate) fn repeats(&self, evdev: u32) -> bool {
+        !self.keymap.is_null() && (self.key_repeats)(self.keymap, evdev + KEY_OFFSET) != 0
+    }
+
+    /// The characters which pressing a key types.
+    pub(crate) fn text(&mut self, evdev: u32) -> String {
+        if self.state.is_null() {
+            return String::new();
+        }
+        let key = evdev + KEY_OFFSET;
+        let mut buf = [0u8; 64];
+        let mut n = 0;
+        if !self.compose.is_null() {
+            let _ = (self.compose_feed)(self.compose, (self.key_sym)(self.state, key) as u32);
+            match (self.compose_status)(self.compose) {
+                COMPOSING => return String::new(),
+                CANCELLED => {
+                    (self.compose_reset)(self.compose);
+                    return String::new();
+                }
+                COMPOSED => {
+                    n = (self.compose_text)(self.compose, buf.as_mut_ptr(), buf.len());
+                    (self.compose_reset)(self.compose);
+                }
+                _ => {}
+            }
+        }
+        if n == 0 {
+            n = (self.key_text)(self.state, key, buf.as_mut_ptr(), buf.len());
+        }
+        let n = (n.max(0) as usize).min(buf.len() - 1);
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    }
+}
+
+impl Drop for Xkb {
+    fn drop(&mut self) {
+        self.unload();
+        if !self.compose.is_null() {
+            (self.compose_unref)(self.compose);
+        }
+        (self.context_unref)(self.context);
+        unsafe {
+            let _ = dlclose(self.lib);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A layout with a letter, an accented letter and Shift.
+    const LAYOUT: &str = r#"xkb_keymap {
+xkb_keycodes { minimum = 8; maximum = 255; <A> = 38; <E> = 26; <LFSH> = 50; };
+xkb_types {
+    type "ONE_LEVEL" { modifiers = none; level_name[Level1] = "Any"; };
+    type "TWO_LEVEL" { modifiers = Shift; map[Shift] = Level2; level_name[Level1] = "Base"; level_name[Level2] = "Shift"; };
+    type "ALPHABETIC" { modifiers = Shift + Lock; map[Shift] = Level2; map[Lock] = Level2; level_name[Level1] = "Base"; level_name[Level2] = "Caps"; };
+    type "KEYPAD" { modifiers = Shift; map[Shift] = Level2; level_name[Level1] = "Base"; level_name[Level2] = "Number"; };
+};
+xkb_compatibility { interpret Any + AnyOf(all) { action = SetMods(modifiers = modMapMods, clearLocks); }; };
+xkb_symbols {
+    key <A> { [ a, A ] };
+    key <E> { [ eacute, Eacute ] };
+    key <LFSH> { [ Shift_L ] };
+    modifier_map Shift { <LFSH> };
+};
+};"#;
+
+    #[test]
+    fn layout_and_shift_give_text() {
+        let Some(mut xkb) = Xkb::open() else {
+            return;
+        };
+        assert_eq!(xkb.text(30), "", "no layout yet");
+        let text = CString::new(LAYOUT).unwrap();
+        xkb.load(text.as_ptr());
+        assert!(!xkb.state.is_null(), "the layout is valid");
+        assert_eq!(xkb.text(30), "a");
+        assert_eq!(xkb.text(18), "é");
+        xkb.set_modifiers(1, 0, 0, 0);
+        assert_eq!(xkb.text(30), "A");
+        assert!(xkb.repeats(30));
+    }
+}

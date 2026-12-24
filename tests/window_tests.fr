@@ -1,6 +1,6 @@
 use window::{
-    Clipboard, ElementState, Event, GamepadAxis, GamepadButton, GamepadEvent, GamepadId,
-    GamepadState, ImeEvent, KeyCode, Modifiers, MouseButton, Window, WindowAttributes, WindowError,
+    ElementState, Event, GamepadAxis, GamepadButton, GamepadEvent, GamepadId, GamepadState,
+    ImeEvent, KeyCode, Modifiers, MouseButton, Window, WindowAttributes, WindowError,
 };
 
 #[test]
@@ -128,10 +128,51 @@ fn file_drop_ime_and_gamepad_types() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_clipboard_roundtrip_preserves_contents() {
-    let original = Clipboard::get_text().unwrap_or_default();
+    let original = window::Clipboard::get_text().unwrap_or_default();
     let probe = "fero-window-clipboard-test-你好";
-    Clipboard::set_text(probe).unwrap();
-    let got = Clipboard::get_text().unwrap();
-    let _ = Clipboard::set_text(&original);
+    window::Clipboard::set_text(probe).unwrap();
+    let got = window::Clipboard::get_text().unwrap();
+    let _ = window::Clipboard::set_text(&original);
     assert_eq!(got, probe);
+}
+
+/// Function, navigation and system keys arrive as key events with named key codes.
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_key_messages() {
+    #[link(name = "user32")]
+    extern "C" {
+        fn PostMessageW(hwnd: *mut u8, msg: u32, wp: usize, lp: isize) -> i32;
+    }
+    let Ok(mut win) = Window::new(WindowAttributes::default().with_visible(false)) else {
+        return;
+    };
+    let window::RawWindowHandle::Win32 { hwnd, .. } = win.raw_handle() else {
+        return;
+    };
+    let _ = win.poll_events();
+    // WM_KEYDOWN for F1 and Page Down, then WM_SYSKEYDOWN and WM_SYSKEYUP for F10.
+    for (msg, vk) in [
+        (0x0100, 0x70),
+        (0x0100, 0x22),
+        (0x0104, 0x79),
+        (0x0105, 0x79),
+    ] {
+        assert_ne!(unsafe { PostMessageW(hwnd as *mut u8, msg, vk, 0) }, 0);
+    }
+    let mut keys = Vec::new();
+    for ev in win.poll_events() {
+        if let Event::KeyboardInput { key, state, .. } = ev {
+            keys.push((key, state));
+        }
+    }
+    assert_eq!(
+        keys,
+        vec![
+            (KeyCode::F1, ElementState::Pressed),
+            (KeyCode::PageDown, ElementState::Pressed),
+            (KeyCode::F10, ElementState::Pressed),
+            (KeyCode::F10, ElementState::Released),
+        ]
+    );
 }

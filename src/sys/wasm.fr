@@ -152,6 +152,32 @@ fn map_dom_code(code: &str) -> KeyCode {
         "ArrowDown" => KeyCode::ArrowDown,
         "ArrowLeft" => KeyCode::ArrowLeft,
         "ArrowRight" => KeyCode::ArrowRight,
+        "F1" => KeyCode::F1,
+        "F2" => KeyCode::F2,
+        "F3" => KeyCode::F3,
+        "F4" => KeyCode::F4,
+        "F5" => KeyCode::F5,
+        "F6" => KeyCode::F6,
+        "F7" => KeyCode::F7,
+        "F8" => KeyCode::F8,
+        "F9" => KeyCode::F9,
+        "F10" => KeyCode::F10,
+        "F11" => KeyCode::F11,
+        "F12" => KeyCode::F12,
+        "Insert" => KeyCode::Insert,
+        "Delete" => KeyCode::Delete,
+        "Home" => KeyCode::Home,
+        "End" => KeyCode::End,
+        "PageUp" => KeyCode::PageUp,
+        "PageDown" => KeyCode::PageDown,
+        "ShiftLeft" => KeyCode::ShiftLeft,
+        "ShiftRight" => KeyCode::ShiftRight,
+        "ControlLeft" => KeyCode::ControlLeft,
+        "ControlRight" => KeyCode::ControlRight,
+        "AltLeft" => KeyCode::AltLeft,
+        "AltRight" => KeyCode::AltRight,
+        "MetaLeft" => KeyCode::MetaLeft,
+        "MetaRight" => KeyCode::MetaRight,
         _ => KeyCode::Unknown(0),
     }
 }
@@ -234,7 +260,9 @@ impl PlatformWindow {
                         state: ElementState::Pressed,
                         modifiers: mods,
                     });
-                    if key_str.chars().count() == 1 {
+                    // Shortcuts are not text, but AltGr reports itself as Ctrl + Alt.
+                    let shortcut = mods.meta || (mods.ctrl && !mods.alt);
+                    if !shortcut && key_str.chars().count() == 1 {
                         if let Some(ch) = key_str.chars().next() {
                             g.push(Event::CharInput(ch));
                         }

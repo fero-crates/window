@@ -114,6 +114,7 @@ extern "C" {
     fn GetClientRect(hwnd: *mut u8, rect: *mut Rect) -> i32;
     fn PeekMessageW(msg: *mut Msg, hwnd: *mut u8, min: u32, max: u32, remove: u32) -> i32;
     fn TranslateMessage(msg: *const Msg) -> i32;
+    fn GetKeyState(vk: i32) -> i16;
     fn DispatchMessageW(msg: *const Msg) -> isize;
     fn DefWindowProcW(hwnd: *mut u8, msg: u32, wp: usize, lp: isize) -> isize;
     fn PostMessageW(hwnd: *mut u8, msg: u32, wp: usize, lp: isize) -> i32;
@@ -404,6 +405,38 @@ fn to_utf16(s: &str) -> Vec<u16> {
     out
 }
 
+/// The modifiers held at the time of the message which is being handled.
+fn active_modifiers() -> Modifiers {
+    let held = |vk: i32| unsafe { GetKeyState(vk) } < 0;
+    Modifiers {
+        shift: held(0x10),
+        ctrl: held(0x11),
+        alt: held(0x12),
+        meta: held(0x5b) || held(0x5c),
+    }
+}
+
+/// Whether the default handling of a message would open the window menu, which freezes the event
+/// loop until the menu closes: Alt or F10 on its own.
+fn opens_menu(msg: &Msg) -> bool {
+    matches!(msg.message, 0x0104 | 0x0105) && matches!(msg.w_param, 0x12 | 0x79)
+}
+
+/// The key of a message; the virtual key alone does not tell left from right.
+fn message_key(msg: &Msg) -> KeyCode {
+    let extended = (msg.l_param >> 24) & 1 != 0;
+    let scan = (msg.l_param >> 16) & 0xff;
+    match msg.w_param {
+        0x10 if scan == 0x36 => KeyCode::ShiftRight,
+        0x10 => KeyCode::ShiftLeft,
+        0x11 if extended => KeyCode::ControlRight,
+        0x11 => KeyCode::ControlLeft,
+        0x12 if extended => KeyCode::AltRight,
+        0x12 => KeyCode::AltLeft,
+        vk => map_win32_vk(vk as u32),
+    }
+}
+
 fn map_win32_vk(vk: u32) -> KeyCode {
     match vk {
         0x41 => KeyCode::KeyA,
@@ -451,6 +484,26 @@ fn map_win32_vk(vk: u32) -> KeyCode {
         0x28 => KeyCode::ArrowDown,
         0x25 => KeyCode::ArrowLeft,
         0x27 => KeyCode::ArrowRight,
+        0x70 => KeyCode::F1,
+        0x71 => KeyCode::F2,
+        0x72 => KeyCode::F3,
+        0x73 => KeyCode::F4,
+        0x74 => KeyCode::F5,
+        0x75 => KeyCode::F6,
+        0x76 => KeyCode::F7,
+        0x77 => KeyCode::F8,
+        0x78 => KeyCode::F9,
+        0x79 => KeyCode::F10,
+        0x7a => KeyCode::F11,
+        0x7b => KeyCode::F12,
+        0x2d => KeyCode::Insert,
+        0x2e => KeyCode::Delete,
+        0x24 => KeyCode::Home,
+        0x23 => KeyCode::End,
+        0x21 => KeyCode::PageUp,
+        0x22 => KeyCode::PageDown,
+        0x5b => KeyCode::MetaLeft,
+        0x5c => KeyCode::MetaRight,
         other => KeyCode::Unknown(other),
     }
 }
@@ -467,6 +520,8 @@ pub(crate) struct PlatformWindow {
     cursor_visible: bool,
     cursor_grabbed: bool,
     last_cursor: Option<(f64, f64)>,
+    /// First half of a character which `WM_CHAR` reports in two messages.
+    high_surrogate: u32,
     fullscreen: bool,
     ime_allowed: bool,
     pending_events: Vec<Event>,
@@ -580,6 +635,7 @@ impl PlatformWindow {
                 cursor_visible: true,
                 cursor_grabbed: false,
                 last_cursor: None,
+                high_surrogate: 0,
                 fullscreen: false,
                 ime_allowed: true,
                 pending_events: Vec::new(),
@@ -812,18 +868,33 @@ impl PlatformWindow {
                         self.focused = false;
                         events.push(Event::Focused(false));
                     }
-                    0x0100 => events.push(Event::KeyboardInput {
-                        key: map_win32_vk(msg.w_param as u32),
+                    // WM_KEYDOWN, and WM_SYSKEYDOWN for F10 and keys pressed with Alt
+                    0x0100 | 0x0104 => events.push(Event::KeyboardInput {
+                        key: message_key(&msg),
                         state: ElementState::Pressed,
-                        modifiers: Modifiers::default(),
+                        modifiers: active_modifiers(),
                     }),
-                    0x0101 => events.push(Event::KeyboardInput {
-                        key: map_win32_vk(msg.w_param as u32),
+                    // WM_KEYUP, WM_SYSKEYUP
+                    0x0101 | 0x0105 => events.push(Event::KeyboardInput {
+                        key: message_key(&msg),
                         state: ElementState::Released,
-                        modifiers: Modifiers::default(),
+                        modifiers: active_modifiers(),
                     }),
                     0x0102 => {
-                        if let Some(ch) = char::from_u32(msg.w_param as u32) {
+                        // WM_CHAR carries UTF-16: other planes arrive as two messages
+                        let unit = msg.w_param as u32;
+                        let high = std::mem::take(&mut self.high_surrogate);
+                        let code = match unit {
+                            0xd800..=0xdbff => {
+                                self.high_surrogate = unit;
+                                0
+                            }
+                            0xdc00..=0xdfff if high != 0 => {
+                                0x10000 + ((high - 0xd800) << 10) + (unit - 0xdc00)
+                            }
+                            _ => unit,
+                        };
+                        if let Some(ch) = char::from_u32(code).filter(|c| !c.is_control()) {
                             events.push(Event::CharInput(ch));
                         }
                     }
@@ -908,6 +979,23 @@ impl PlatformWindow {
                             delta_y: delta,
                         });
                     }
+                    0x020E => {
+                        // WM_MOUSEHWHEEL
+                        let delta = (((msg.w_param >> 16) & 0xffff) as i16) as f64 / 120.0;
+                        events.push(Event::MouseWheel {
+                            delta_x: delta,
+                            delta_y: 0.0,
+                        });
+                    }
+                    0x020B | 0x020C => events.push(Event::MouseInput {
+                        // WM_XBUTTONDOWN, WM_XBUTTONUP: back is 3, forward is 4
+                        button: MouseButton::Other(((msg.w_param >> 16) & 0xffff) as u16 + 2),
+                        state: if msg.message == 0x020B {
+                            ElementState::Pressed
+                        } else {
+                            ElementState::Released
+                        },
+                    }),
                     0x010D => {
                         if self.ime_allowed {
                             events.push(Event::Ime(ImeEvent::Enabled));
@@ -990,7 +1078,9 @@ impl PlatformWindow {
                     _ => {}
                 }
                 let _ = TranslateMessage(&msg as *const Msg);
-                let _ = DispatchMessageW(&msg as *const Msg);
+                if !opens_menu(&msg) {
+                    let _ = DispatchMessageW(&msg as *const Msg);
+                }
             }
             let mut r = Rect {
                 left: 0,

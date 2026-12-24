@@ -863,7 +863,40 @@ fn map_macos_keycode(code: u16) -> KeyCode {
         125 => KeyCode::ArrowDown,
         123 => KeyCode::ArrowLeft,
         124 => KeyCode::ArrowRight,
+        122 => KeyCode::F1,
+        120 => KeyCode::F2,
+        99 => KeyCode::F3,
+        118 => KeyCode::F4,
+        96 => KeyCode::F5,
+        97 => KeyCode::F6,
+        98 => KeyCode::F7,
+        100 => KeyCode::F8,
+        101 => KeyCode::F9,
+        109 => KeyCode::F10,
+        103 => KeyCode::F11,
+        111 => KeyCode::F12,
+        114 => KeyCode::Insert,
+        117 => KeyCode::Delete,
+        115 => KeyCode::Home,
+        119 => KeyCode::End,
+        116 => KeyCode::PageUp,
+        121 => KeyCode::PageDown,
+        56 => KeyCode::ShiftLeft,
+        60 => KeyCode::ShiftRight,
+        59 => KeyCode::ControlLeft,
+        62 => KeyCode::ControlRight,
+        58 => KeyCode::AltLeft,
+        61 => KeyCode::AltRight,
+        55 => KeyCode::MetaLeft,
+        54 => KeyCode::MetaRight,
         other => KeyCode::Unknown(other as u32),
+    }
+}
+
+fn other_button(number: usize) -> MouseButton {
+    match number {
+        2 => MouseButton::Middle,
+        n => MouseButton::Other(n as u16),
     }
 }
 
@@ -1315,11 +1348,11 @@ impl PlatformWindow {
                 state: ElementState::Released,
             }),
             25 => out.push(Event::MouseInput {
-                button: MouseButton::Middle,
+                button: other_button(msg0_usize(ev, sel(b"buttonNumber\0"))),
                 state: ElementState::Pressed,
             }),
             26 => out.push(Event::MouseInput {
-                button: MouseButton::Middle,
+                button: other_button(msg0_usize(ev, sel(b"buttonNumber\0"))),
                 state: ElementState::Released,
             }),
             5 | 6 | 7 | 27 => {
@@ -1340,32 +1373,67 @@ impl PlatformWindow {
                     delta_y: dy,
                 });
             }
-            10 | 11 => {
-                let code = msg0_u16(ev, sel(b"keyCode\0"));
-                let flags = msg0_usize(ev, sel(b"modifierFlags\0"));
-                let state = if ty == 10 {
-                    ElementState::Pressed
-                } else {
-                    ElementState::Released
-                };
-                out.push(Event::KeyboardInput {
-                    key: map_macos_keycode(code),
-                    state,
-                    modifiers: map_macos_modifiers(flags),
-                });
-                if ty == 10 && !self.ime_allowed {
-                    let chars_ns = msg0_id(ev, sel(b"characters\0"));
-                    let text = from_ns_string(chars_ns);
-                    for ch in text.chars() {
-                        let cp = ch as u32;
-                        if cp >= 0x20 && !(cp >= 0xF700 && cp <= 0xF8FF) {
-                            out.push(Event::CharInput(ch));
-                        }
+            10 | 11 | 12 => translate_key(ev, ty, self.ime_allowed, out),
+            _ => {}
+        }
+    }
+}
+
+/// Translates a keyDown (10), keyUp (11) or flagsChanged (12) event.
+unsafe fn translate_key(ev: ObjcId, ty: usize, ime_allowed: bool, out: &mut Vec<Event>) {
+    match ty {
+        10 | 11 => {
+            let code = msg0_u16(ev, sel(b"keyCode\0"));
+            let flags = msg0_usize(ev, sel(b"modifierFlags\0"));
+            let state = if ty == 10 {
+                ElementState::Pressed
+            } else {
+                ElementState::Released
+            };
+            out.push(Event::KeyboardInput {
+                key: map_macos_keycode(code),
+                state,
+                modifiers: map_macos_modifiers(flags),
+            });
+            // Command and Control shortcuts are not text.
+            let shortcut = flags & ((1 << 18) | (1 << 20)) != 0;
+            if ty == 10 && !ime_allowed && !shortcut {
+                let chars_ns = msg0_id(ev, sel(b"characters\0"));
+                let text = from_ns_string(chars_ns);
+                for ch in text.chars() {
+                    let cp = ch as u32;
+                    if cp >= 0x20 && cp != 0x7f && !(cp >= 0xF700 && cp <= 0xF8FF) {
+                        out.push(Event::CharInput(ch));
                     }
                 }
             }
-            _ => {}
         }
+        12 => {
+            // NSEventTypeFlagsChanged: a modifier key; the low bits tell left from right
+            let code = msg0_u16(ev, sel(b"keyCode\0"));
+            let flags = msg0_usize(ev, sel(b"modifierFlags\0"));
+            let bit = match code {
+                59 => 0x1,
+                56 => 0x2,
+                60 => 0x4,
+                55 => 0x8,
+                54 => 0x10,
+                58 => 0x20,
+                61 => 0x40,
+                62 => 0x2000,
+                _ => return,
+            };
+            out.push(Event::KeyboardInput {
+                key: map_macos_keycode(code),
+                state: if flags & bit != 0 {
+                    ElementState::Pressed
+                } else {
+                    ElementState::Released
+                },
+                modifiers: map_macos_modifiers(flags),
+            });
+        }
+        _ => {}
     }
 }
 
@@ -1390,5 +1458,73 @@ impl Drop for PlatformWindow {
                 msg0_void(self.ns_window, sel(b"release\0"));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn CGEventCreateKeyboardEvent(source: *mut u8, key: u16, down: bool) -> *mut u8;
+        fn CGEventSetFlags(event: *mut u8, flags: u64);
+        fn CGEventSetType(event: *mut u8, ty: u32);
+        fn CFRelease(object: *mut u8);
+    }
+
+    /// Translates a system event, without the text, which needs the main thread.
+    fn translate(ty: u32, code: u16, flags: u64) -> Vec<Event> {
+        let mut out = Vec::new();
+        unsafe {
+            // Without a call into AppKit the framework is not loaded.
+            let _ = NSApplicationLoad();
+            let _pool = AutoreleasePool::new();
+            assert!(!cls(b"NSEvent\0").is_null());
+            let cg = CGEventCreateKeyboardEvent(ptr::null_mut(), code, ty != 11);
+            assert!(!cg.is_null());
+            CGEventSetType(cg, ty);
+            CGEventSetFlags(cg, flags);
+            let event_with: extern "C" fn(ObjcId, ObjcSel, *mut u8) -> ObjcId =
+                transmute(objc_msgSend as *const u8);
+            let ev = event_with(cls(b"NSEvent\0") as ObjcId, sel(b"eventWithCGEvent:\0"), cg);
+            assert!(!ev.is_null());
+            translate_key(ev, msg0_usize(ev, sel(b"type\0")), true, &mut out);
+            CFRelease(cg);
+        }
+        out
+    }
+
+    fn key(key: KeyCode, state: ElementState, shift: bool, meta: bool) -> Vec<Event> {
+        vec![Event::KeyboardInput {
+            key,
+            state,
+            modifiers: Modifiers {
+                shift,
+                ctrl: false,
+                alt: false,
+                meta,
+            },
+        }]
+    }
+
+    #[test]
+    fn keys_and_modifiers() {
+        let (down, up) = (ElementState::Pressed, ElementState::Released);
+        assert_eq!(translate(10, 122, 0), key(KeyCode::F1, down, false, false));
+        assert_eq!(
+            translate(11, 121, 1 << 17),
+            key(KeyCode::PageDown, up, true, false)
+        );
+        // Shift and Command arrive as changes of the flags, with a bit for each side.
+        assert_eq!(
+            translate(12, 56, (1 << 17) | 0x2),
+            key(KeyCode::ShiftLeft, down, true, false)
+        );
+        assert_eq!(translate(12, 56, 0), key(KeyCode::ShiftLeft, up, false, false));
+        assert_eq!(
+            translate(12, 54, (1 << 20) | 0x10),
+            key(KeyCode::MetaRight, down, false, true)
+        );
     }
 }

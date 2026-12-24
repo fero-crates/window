@@ -35,7 +35,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb libx11-6 xclip
+          sudo apt-get install -y xvfb libx11-6 libxtst6 libxkbcommon0 xclip
 
       - name: Check formatting
         if: runner.os != 'Windows'
@@ -50,6 +50,14 @@ jobs:
       - name: Run tests (macOS / Windows)
         if: runner.os != 'Linux'
         run: fero test --check -D warnings
+
+      - name: Type with an input method (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y --no-install-recommends dbus sway wtype xdotool \
+            fcitx5 fcitx5-chinese-addons fcitx5-frontend-all
+          tests/ime.sh wayland
+          tests/ime.sh x11
 
       - name: Check documentation
         run: |
