@@ -1,5 +1,5 @@
 //! Browser HTML `<canvas>` backend for `js-wasm32` targets via `std::js`,
-//! including real DOM keyboard, pointer, and wheel event listeners.
+//! including real DOM pointer, wheel, keyboard, and hidden-`<textarea>` IME composition support.
 
 use std::{
     js::{FromJs, Func, Promise, Type, Value, global},
@@ -14,6 +14,10 @@ use crate::{
         MouseButton, RawWindowHandle,
     },
 };
+
+fn js_obj() -> Value {
+    global().get("Object").new(&[])
+}
 
 pub(crate) fn clipboard_get_text() -> WindowResult<String> {
     let nav = global().get("navigator");
@@ -47,7 +51,7 @@ pub(crate) fn clipboard_set_text(text: &str) -> WindowResult<()> {
     Ok(())
 }
 
-#[allow(dead_code)]
+#[cfg(feature = "gamepad")]
 pub(crate) fn poll_gamepads() -> Vec<GamepadState> {
     let mut out = Vec::new();
     let nav = global().get("navigator");
@@ -191,13 +195,92 @@ fn map_dom_button(btn: i64) -> MouseButton {
     }
 }
 
+fn is_nav_key(key: KeyCode) -> bool {
+    matches!(
+        key,
+        KeyCode::Tab
+            | KeyCode::Backspace
+            | KeyCode::Delete
+            | KeyCode::ArrowLeft
+            | KeyCode::ArrowRight
+            | KeyCode::ArrowUp
+            | KeyCode::ArrowDown
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Space
+    )
+}
+
+fn create_ime_textarea(doc: &Value) -> Value {
+    let ta = doc.call("createElement", &[Value::from("textarea")]);
+    let _ = ta.call(
+        "setAttribute",
+        &[Value::from("autocomplete"), Value::from("off")],
+    );
+    let _ = ta.call(
+        "setAttribute",
+        &[Value::from("autocorrect"), Value::from("off")],
+    );
+    let _ = ta.call(
+        "setAttribute",
+        &[Value::from("autocapitalize"), Value::from("off")],
+    );
+    let _ = ta.call(
+        "setAttribute",
+        &[Value::from("spellcheck"), Value::from("false")],
+    );
+    let _ = ta.call(
+        "setAttribute",
+        &[Value::from("aria-hidden"), Value::from("true")],
+    );
+    let _ = ta.call(
+        "setAttribute",
+        &[Value::from("tabindex"), Value::from("-1")],
+    );
+    let _ = ta.call(
+        "setAttribute",
+        &[Value::from("data-fero-ime"), Value::from("1")],
+    );
+    let st = ta.get("style");
+    if st.type_of() == Type::Object {
+        st.set("position", "fixed");
+        st.set("left", "-9999px");
+        st.set("top", "0px");
+        st.set("width", "2px");
+        st.set("height", "20px");
+        st.set("opacity", "0");
+        st.set("pointerEvents", "none");
+        st.set("border", "0");
+        st.set("padding", "0");
+        st.set("margin", "0");
+        st.set("outline", "none");
+        st.set("resize", "none");
+        st.set("overflow", "hidden");
+        st.set("background", "transparent");
+        st.set("color", "transparent");
+        st.set("caretColor", "transparent");
+        st.set("zIndex", "9999");
+        st.set("fontSize", "16px");
+    }
+    let body = doc.get("body");
+    if body.type_of() == Type::Object {
+        let _ = body.call("appendChild", &[ta.clone()]);
+    }
+    ta
+}
+
 pub(crate) struct PlatformWindow {
     canvas: Value,
+    ime_input: Value,
+    owned_canvas: bool,
     canvas_id: u32,
     width: u32,
     height: u32,
     scale_factor: f64,
     focused: bool,
+    ime_allowed: bool,
     closed: bool,
     redraw_pending: bool,
     queue: Arc<Mutex<Vec<Event>>>,
@@ -220,92 +303,153 @@ impl PlatformWindow {
         }
         let dpr = win.get("devicePixelRatio");
         let scale = if dpr.type_of() == Type::Number && dpr.float() > 0.0 {
-            dpr.float()
+            dpr.float().min(2.0)
         } else {
             1.0
         };
-        let canvas = doc.call("createElement", &[Value::from("canvas")]);
-        let pw = (attrs.width as f64 * scale + 0.5) as u32;
-        let ph = (attrs.height as f64 * scale + 0.5) as u32;
-        canvas.set("width", pw as f64);
-        canvas.set("height", ph as f64);
-        doc.set("title", attrs.title.as_str());
 
-        if attrs.visible {
-            let body = doc.get("body");
-            if body.type_of() == Type::Object {
-                let _ = body.call("appendChild", &[canvas.clone()]);
+        let (canvas, owned_canvas, logical_w, logical_h) = if let Some(ref cid) = attrs.canvas_id {
+            let existing = doc.call("getElementById", &[Value::from(cid.as_str())]);
+            if existing.type_of() != Type::Object {
+                return Err(WindowError::Platform(
+                    format!(
+                    "DOM <canvas id=\"{}\"> not found",
+                    cid
+                ),
+                ));
+            }
+            let cw = existing.get("clientWidth").int().max(0) as u32;
+            let ch = existing.get("clientHeight").int().max(0) as u32;
+            let lw = if cw > 0 { cw } else { attrs.width };
+            let lh = if ch > 0 { ch } else { attrs.height };
+            let pw = (lw as f64 * scale + 0.5) as u32;
+            let ph = (lh as f64 * scale + 0.5) as u32;
+            if existing.get("width").int().max(0) as u32 != pw {
+                existing.set("width", pw as f64);
+            }
+            if existing.get("height").int().max(0) as u32 != ph {
+                existing.set("height", ph as f64);
+            }
+            let _ = existing.call("setAttribute", &[Value::from("tabindex"), Value::from("0")]);
+            (existing, false, lw, lh)
+        } else {
+            let c = doc.call("createElement", &[Value::from("canvas")]);
+            let pw = (attrs.width as f64 * scale + 0.5) as u32;
+            let ph = (attrs.height as f64 * scale + 0.5) as u32;
+            c.set("width", pw as f64);
+            c.set("height", ph as f64);
+            let _ = c.call("setAttribute", &[Value::from("tabindex"), Value::from("0")]);
+            doc.set("title", attrs.title.as_str());
+            if attrs.visible {
+                let body = doc.get("body");
+                if body.type_of() == Type::Object {
+                    let _ = body.call("appendChild", &[c.clone()]);
+                }
+            }
+            (c, true, attrs.width, attrs.height)
+        };
+
+        // Expose active canvas to `gpu` WebGPU / WebGL2 backends automatically.
+        win.set("__fero_webgpu_canvas", canvas.clone());
+        win.set("__fero_webgl_canvas", canvas.clone());
+
+        let ime_input = create_ime_textarea(&doc);
+        let queue: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(Vec::new()));
+        let composing: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+        let mut listeners = Vec::new();
+
+        // Bind keyboard listeners on canvas + hidden IME textarea (when embedded) or window.
+        let kb_targets: Vec<Value> = if owned_canvas {
+            vec![win.clone()]
+        } else {
+            vec![canvas.clone(), ime_input.clone()]
+        };
+
+        for tgt in kb_targets.iter() {
+            // keydown
+            {
+                let q = queue.clone();
+                let comp = composing.clone();
+                let from_ime = !owned_canvas && tgt.equal(&ime_input);
+                let f = Func::new(move |_this, args| {
+                    if let Some(ev) = args.first() {
+                        let is_comp = ev.get("isComposing").bool()
+                            || ev.get("keyCode").int() == 229
+                            || ev.get("key").string() == "Process"
+                            || *comp.lock().unwrap();
+                        if is_comp {
+                            return Value::undefined();
+                        }
+                        let code = ev.get("code").string();
+                        let key_str = ev.get("key").string();
+                        let mapped = map_dom_code(&code);
+                        let mods = Modifiers {
+                            shift: ev.get("shiftKey").bool(),
+                            ctrl: ev.get("ctrlKey").bool(),
+                            alt: ev.get("altKey").bool(),
+                            meta: ev.get("metaKey").bool(),
+                        };
+                        if is_nav_key(mapped) {
+                            let _ = ev.call("preventDefault", &[]);
+                        }
+                        let mut g = q.lock().unwrap();
+                        g.push(Event::KeyboardInput {
+                            key: mapped,
+                            state: ElementState::Pressed,
+                            modifiers: mods,
+                        });
+                        // When typing in the hidden IME textarea, printable characters arrive via
+                        // `input` (or `compositionend` for CJK); only emit CharInput here when
+                        // typing directly on the canvas (non-IME).
+                        let shortcut = mods.meta || (mods.ctrl && !mods.alt);
+                        if !from_ime && !shortcut && key_str.chars().count() == 1 {
+                            if let Some(ch) = key_str.chars().next() {
+                                g.push(Event::CharInput(ch));
+                            }
+                        }
+                    }
+                    Value::undefined()
+                });
+                let _ = tgt.call(
+                    "addEventListener",
+                    &[Value::from("keydown"), Value::from(&f)],
+                );
+                listeners.push(f);
+            }
+            // keyup
+            {
+                let q = queue.clone();
+                let f = Func::new(move |_this, args| {
+                    if let Some(ev) = args.first() {
+                        let code = ev.get("code").string();
+                        let mods = Modifiers {
+                            shift: ev.get("shiftKey").bool(),
+                            ctrl: ev.get("ctrlKey").bool(),
+                            alt: ev.get("altKey").bool(),
+                            meta: ev.get("metaKey").bool(),
+                        };
+                        q.lock().unwrap().push(Event::KeyboardInput {
+                            key: map_dom_code(&code),
+                            state: ElementState::Released,
+                            modifiers: mods,
+                        });
+                    }
+                    Value::undefined()
+                });
+                let _ = tgt.call("addEventListener", &[Value::from("keyup"), Value::from(&f)]);
+                listeners.push(f);
             }
         }
 
-        let queue: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(Vec::new()));
-        let mut listeners = Vec::new();
-
-        // keydown
-        {
-            let q = queue.clone();
-            let f = Func::new(move |_this, args| {
-                if let Some(ev) = args.first() {
-                    let code = ev.get("code").string();
-                    let key_str = ev.get("key").string();
-                    let mods = Modifiers {
-                        shift: ev.get("shiftKey").bool(),
-                        ctrl: ev.get("ctrlKey").bool(),
-                        alt: ev.get("altKey").bool(),
-                        meta: ev.get("metaKey").bool(),
-                    };
-                    let mut g = q.lock().unwrap();
-                    g.push(Event::KeyboardInput {
-                        key: map_dom_code(&code),
-                        state: ElementState::Pressed,
-                        modifiers: mods,
-                    });
-                    // Shortcuts are not text, but AltGr reports itself as Ctrl + Alt.
-                    let shortcut = mods.meta || (mods.ctrl && !mods.alt);
-                    if !shortcut && key_str.chars().count() == 1 {
-                        if let Some(ch) = key_str.chars().next() {
-                            g.push(Event::CharInput(ch));
-                        }
-                    }
-                }
-                Value::undefined()
-            });
-            let _ = win.call(
-                "addEventListener",
-                &[Value::from("keydown"), Value::from(&f)],
-            );
-            listeners.push(f);
-        }
-        // keyup
-        {
-            let q = queue.clone();
-            let f = Func::new(move |_this, args| {
-                if let Some(ev) = args.first() {
-                    let code = ev.get("code").string();
-                    let mods = Modifiers {
-                        shift: ev.get("shiftKey").bool(),
-                        ctrl: ev.get("ctrlKey").bool(),
-                        alt: ev.get("altKey").bool(),
-                        meta: ev.get("metaKey").bool(),
-                    };
-                    q.lock().unwrap().push(Event::KeyboardInput {
-                        key: map_dom_code(&code),
-                        state: ElementState::Released,
-                        modifiers: mods,
-                    });
-                }
-                Value::undefined()
-            });
-            let _ = win.call("addEventListener", &[Value::from("keyup"), Value::from(&f)]);
-            listeners.push(f);
-        }
         // pointermove
         {
             let q = queue.clone();
+            let c_ref = canvas.clone();
             let f = Func::new(move |_this, args| {
                 if let Some(ev) = args.first() {
-                    let x = ev.get("offsetX").float();
-                    let y = ev.get("offsetY").float();
+                    let rect = c_ref.call("getBoundingClientRect", &[]);
+                    let x = ev.get("clientX").float() - rect.get("left").float();
+                    let y = ev.get("clientY").float() - rect.get("top").float();
                     let dx = ev.get("movementX").float();
                     let dy = ev.get("movementY").float();
                     let mut g = q.lock().unwrap();
@@ -322,24 +466,51 @@ impl PlatformWindow {
             );
             listeners.push(f);
         }
-        // pointerdown / pointerup
-        for &(ev_name, is_down) in &[("pointerdown", true), ("pointerup", false)] {
+        // pointerdown on canvas
+        {
             let q = queue.clone();
-            let state = if is_down {
-                ElementState::Pressed
-            } else {
-                ElementState::Released
-            };
+            let c_ref = canvas.clone();
             let f = Func::new(move |_this, args| {
                 if let Some(ev) = args.first() {
+                    let focus_opts = js_obj();
+                    focus_opts.set("preventScroll", true);
+                    let _ = c_ref.call("focus", &[focus_opts]);
+                    let rect = c_ref.call("getBoundingClientRect", &[]);
+                    let x = ev.get("clientX").float() - rect.get("left").float();
+                    let y = ev.get("clientY").float() - rect.get("top").float();
                     let btn = map_dom_button(ev.get("button").int());
-                    q.lock()
-                        .unwrap()
-                        .push(Event::MouseInput { button: btn, state });
+                    let mut g = q.lock().unwrap();
+                    g.push(Event::CursorMoved { x, y });
+                    g.push(Event::MouseInput {
+                        button: btn,
+                        state: ElementState::Pressed,
+                    });
                 }
                 Value::undefined()
             });
-            let _ = canvas.call("addEventListener", &[Value::from(ev_name), Value::from(&f)]);
+            let _ = canvas.call(
+                "addEventListener",
+                &[Value::from("pointerdown"), Value::from(&f)],
+            );
+            listeners.push(f);
+        }
+        // pointerup on window (ensures drags released outside canvas still end cleanly)
+        {
+            let q = queue.clone();
+            let f = Func::new(move |_this, args| {
+                if let Some(ev) = args.first() {
+                    let btn = map_dom_button(ev.get("button").int());
+                    q.lock().unwrap().push(Event::MouseInput {
+                        button: btn,
+                        state: ElementState::Released,
+                    });
+                }
+                Value::undefined()
+            });
+            let _ = win.call(
+                "addEventListener",
+                &[Value::from("pointerup"), Value::from(&f)],
+            );
             listeners.push(f);
         }
         // wheel
@@ -347,8 +518,8 @@ impl PlatformWindow {
             let q = queue.clone();
             let f = Func::new(move |_this, args| {
                 if let Some(ev) = args.first() {
-                    let dx = ev.get("deltaX").float();
-                    let dy = ev.get("deltaY").float();
+                    let dx = ev.get("deltaX").float() / 24.0;
+                    let dy = ev.get("deltaY").float() / 24.0;
                     q.lock().unwrap().push(Event::MouseWheel {
                         delta_x: dx,
                         delta_y: dy,
@@ -410,14 +581,17 @@ impl PlatformWindow {
             let _ = canvas.call("addEventListener", &[Value::from("drop"), Value::from(&f)]);
             listeners.push(f);
         }
-        // IME: compositionstart / compositionupdate / compositionend
+        // Real browser IME on hidden <textarea>: compositionstart / compositionupdate /
+        // compositionend / input
         {
             let q = queue.clone();
+            let comp = composing.clone();
             let f = Func::new(move |_this, _args| {
+                *comp.lock().unwrap() = true;
                 q.lock().unwrap().push(Event::Ime(ImeEvent::Enabled));
                 Value::undefined()
             });
-            let _ = win.call(
+            let _ = ime_input.call(
                 "addEventListener",
                 &[Value::from("compositionstart"), Value::from(&f)],
             );
@@ -434,7 +608,7 @@ impl PlatformWindow {
                 }
                 Value::undefined()
             });
-            let _ = win.call(
+            let _ = ime_input.call(
                 "addEventListener",
                 &[Value::from("compositionupdate"), Value::from(&f)],
             );
@@ -442,29 +616,65 @@ impl PlatformWindow {
         }
         {
             let q = queue.clone();
+            let comp = composing.clone();
+            let ta_ref = ime_input.clone();
             let f = Func::new(move |_this, args| {
+                *comp.lock().unwrap() = false;
                 if let Some(ev) = args.first() {
                     let data = ev.get("data").string();
                     let mut g = q.lock().unwrap();
-                    g.push(Event::Ime(ImeEvent::Commit(data)));
+                    if !data.is_empty() {
+                        g.push(Event::Ime(ImeEvent::Commit(data)));
+                    }
                     g.push(Event::Ime(ImeEvent::Disabled));
                 }
+                ta_ref.set("value", "");
                 Value::undefined()
             });
-            let _ = win.call(
+            let _ = ime_input.call(
                 "addEventListener",
                 &[Value::from("compositionend"), Value::from(&f)],
             );
             listeners.push(f);
         }
+        {
+            let q = queue.clone();
+            let comp = composing.clone();
+            let ta_ref = ime_input.clone();
+            let f = Func::new(move |_this, args| {
+                let is_comp = args
+                    .first()
+                    .map_or(false, |ev| ev.get("isComposing").bool())
+                    || *comp.lock().unwrap();
+                if is_comp {
+                    return Value::undefined();
+                }
+                let val = ta_ref.get("value").string();
+                if !val.is_empty() {
+                    let mut g = q.lock().unwrap();
+                    for ch in val.chars() {
+                        if !ch.is_control() {
+                            g.push(Event::CharInput(ch));
+                        }
+                    }
+                    ta_ref.set("value", "");
+                }
+                Value::undefined()
+            });
+            let _ = ime_input.call("addEventListener", &[Value::from("input"), Value::from(&f)]);
+            listeners.push(f);
+        }
 
         Ok(PlatformWindow {
             canvas,
+            ime_input,
+            owned_canvas,
             canvas_id: 1,
-            width: attrs.width,
-            height: attrs.height,
+            width: logical_w,
+            height: logical_h,
             scale_factor: scale,
             focused: true,
+            ime_allowed: false,
             closed: false,
             redraw_pending: true,
             queue,
@@ -477,9 +687,11 @@ impl PlatformWindow {
     }
 
     pub(crate) fn set_title(&mut self, title: &str) {
-        let doc = global().get("document");
-        if doc.type_of() == Type::Object {
-            doc.set("title", title);
+        if self.owned_canvas {
+            let doc = global().get("document");
+            if doc.type_of() == Type::Object {
+                doc.set("title", title);
+            }
         }
     }
 
@@ -552,14 +764,45 @@ impl PlatformWindow {
     }
 
     pub(crate) fn set_ime_allowed(&mut self, allowed: bool) {
-        self.queue.lock().unwrap().push(Event::Ime(if allowed {
-            ImeEvent::Enabled
+        if self.ime_allowed == allowed {
+            return;
+        }
+        self.ime_allowed = allowed;
+        let opts = js_obj();
+        opts.set("preventScroll", true);
+        if allowed {
+            let _ = self.ime_input.call("focus", &[opts]);
         } else {
-            ImeEvent::Disabled
-        }));
+            self.ime_input.set("value", "");
+            let _ = self.ime_input.call("blur", &[]);
+        }
     }
 
-    pub(crate) fn set_ime_cursor_area(&mut self, _x: i32, _y: i32, _width: u32, _height: u32) {}
+    pub(crate) fn set_ime_cursor_area(&mut self, x: i32, y: i32, _width: u32, height: u32) {
+        let rect = self.canvas.call("getBoundingClientRect", &[]);
+        let left = rect.get("left").float() + (x as f64);
+        let top = rect.get("top").float() + (y as f64);
+        let st = self.ime_input.get("style");
+        if st.type_of() == Type::Object {
+            st.set("left", format!("{:.1}px", left).as_str());
+            st.set("top", format!("{:.1}px", top).as_str());
+            st.set("height", format!("{}px", height.max(18)).as_str());
+        }
+        if self.ime_allowed {
+            let doc = global().get("document");
+            let active = doc.get("activeElement");
+            let body = doc.get("body");
+            if !active.equal(&self.ime_input)
+                && (active.equal(&self.canvas)
+                    || active.equal(&body)
+                    || active.type_of() != Type::Object)
+            {
+                let opts = js_obj();
+                opts.set("preventScroll", true);
+                let _ = self.ime_input.call("focus", &[opts]);
+            }
+        }
+    }
 
     pub(crate) fn is_closed(&self) -> bool {
         self.closed
@@ -567,7 +810,10 @@ impl PlatformWindow {
 
     pub(crate) fn close(&mut self) {
         self.closed = true;
-        let _ = self.canvas.call("remove", &[]);
+        let _ = self.ime_input.call("remove", &[]);
+        if self.owned_canvas {
+            let _ = self.canvas.call("remove", &[]);
+        }
     }
 
     pub(crate) fn poll_events(&mut self) -> Vec<Event> {
