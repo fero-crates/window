@@ -176,3 +176,43 @@ fn windows_key_messages() {
         ]
     );
 }
+
+/// Thread messages and non-queued focus messages are pumped cleanly so hidden OS IME/TSF helper
+/// windows on the GUI thread are never starved.
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_pumps_thread_messages_and_focus() {
+    #[link(name = "kernel32")]
+    extern "C" {
+        fn GetCurrentThreadId() -> u32;
+    }
+    #[link(name = "user32")]
+    extern "C" {
+        fn PostThreadMessageW(tid: u32, msg: u32, wp: usize, lp: isize) -> i32;
+        fn SendMessageW(hwnd: *mut u8, msg: u32, wp: usize, lp: isize) -> isize;
+    }
+    let Ok(mut win) = Window::new(WindowAttributes::default().with_visible(false)) else {
+        return;
+    };
+    let window::RawWindowHandle::Win32 { hwnd, .. } = win.raw_handle() else {
+        return;
+    };
+    let _ = win.poll_events();
+
+    // Post a thread-level message (hwnd == NULL) and send non-queued WM_SETFOCUS / WM_KILLFOCUS.
+    unsafe {
+        let tid = GetCurrentThreadId();
+        let _ = PostThreadMessageW(tid, 0x0400 + 99, 0, 0);
+        let _ = SendMessageW(hwnd as *mut u8, 0x0007, 0, 0);
+        let _ = SendMessageW(hwnd as *mut u8, 0x0008, 0, 0);
+    }
+
+    let mut focus_events = Vec::new();
+    for ev in win.poll_events() {
+        if let Event::Focused(f) = ev {
+            focus_events.push(f);
+        }
+    }
+    assert_eq!(focus_events, vec![true, false]);
+    assert!(!win.is_focused());
+}

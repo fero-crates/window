@@ -274,6 +274,10 @@ pub(crate) fn poll_gamepads() -> Vec<GamepadState> {
 /// posted message keeps the window alive and lets the application observe
 /// `Event::CloseRequested`, matching the macOS / X11 backends.
 const WM_FERO_CLOSE_REQUESTED: u32 = 0x0400 + 1; // WM_USER + 1
+const WM_FERO_FOCUSED: u32 = 0x0400 + 2;
+const WM_FERO_UNFOCUSED: u32 = 0x0400 + 3;
+const WM_FERO_IME_START: u32 = 0x0400 + 4;
+const WM_FERO_IME_END: u32 = 0x0400 + 5;
 
 const USER_DEFAULT_SCREEN_DPI: u32 = 96;
 
@@ -358,6 +362,34 @@ extern "C" fn wnd_proc(hwnd: *mut u8, msg: u32, wp: usize, lp: isize) -> isize {
         }
         return 0;
     }
+    if msg == 0x0007 {
+        // WM_SETFOCUS is sent directly to wnd_proc; forward to poll_events and let
+        // DefWindowProcW notify Windows TSF / IMM32 cleanly.
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_FERO_FOCUSED, 0, 0);
+        }
+    } else if msg == 0x0008 {
+        // WM_KILLFOCUS is sent directly to wnd_proc; forward to poll_events and let
+        // DefWindowProcW release focus cleanly for Windows TSF / IMM32.
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_FERO_UNFOCUSED, 0, 0);
+        }
+    } else if msg == 0x010D {
+        // WM_IME_STARTCOMPOSITION
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_FERO_IME_START, 0, 0);
+        }
+    } else if msg == 0x010E {
+        // WM_IME_ENDCOMPOSITION
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_FERO_IME_END, 0, 0);
+        }
+    } else if msg == 0x0112 && (wp & 0xFFF0) == 0xF100 && lp == 0 {
+        // WM_SYSCOMMAND: suppress bare Alt / F10 SC_KEYMENU (0xF100) so the window menu does
+        // not freeze the event loop, while still allowing DispatchMessageW to process Alt+Shift
+        // IME layout switches and Alt+Tab normally.
+        return 0;
+    }
     if msg == 0x02E0 {
         // WM_DPICHANGED: move/resize to the rectangle Windows suggests for the new DPI so the
         // window keeps its logical size when dragged between monitors.
@@ -414,12 +446,6 @@ fn active_modifiers() -> Modifiers {
         alt: held(0x12),
         meta: held(0x5b) || held(0x5c),
     }
-}
-
-/// Whether the default handling of a message would open the window menu, which freezes the event
-/// loop until the menu closes: Alt or F10 on its own.
-fn opens_menu(msg: &Msg) -> bool {
-    matches!(msg.message, 0x0104 | 0x0105) && matches!(msg.w_param, 0x12 | 0x79)
 }
 
 /// The key of a message; the virtual key alone does not tell left from right.
@@ -853,18 +879,33 @@ impl PlatformWindow {
                 time: 0,
                 pt: Point { x: 0, y: 0 },
             };
-            while PeekMessageW(&mut msg as *mut Msg, self.hwnd, 0, 0, 1) != 0 {
+            // Pump ALL messages on this thread (`hwnd = NULL`), not just `self.hwnd`!
+            // Windows TSF / IMM32 attaches hidden helper windows ("Default IME", "MSCTFIME UI",
+            // "CicMarshalWndClass") and thread messages to every GUI thread. Filtering
+            // `PeekMessageW` to `self.hwnd` starves those hidden windows and stalls Chinese/CJK
+            // IME focus handoff across other applications when the user switches away.
+            while PeekMessageW(&mut msg as *mut Msg, ptr::null_mut(), 0, 0, 1) != 0 {
+                if msg.message == 0x0012 {
+                    // WM_QUIT (thread-level quit message; hwnd is NULL)
+                    self.closed = true;
+                    events.push(Event::CloseRequested);
+                    continue;
+                }
+                if msg.hwnd != self.hwnd {
+                    let _ = TranslateMessage(&msg as *const Msg);
+                    let _ = DispatchMessageW(&msg as *const Msg);
+                    continue;
+                }
                 match msg.message {
-                    WM_FERO_CLOSE_REQUESTED | 0x0012 => {
-                        // close request from wnd_proc, or WM_QUIT
+                    WM_FERO_CLOSE_REQUESTED => {
                         self.closed = true;
                         events.push(Event::CloseRequested);
                     }
-                    0x0007 => {
+                    0x0007 | WM_FERO_FOCUSED => {
                         self.focused = true;
                         events.push(Event::Focused(true));
                     }
-                    0x0008 => {
+                    0x0008 | WM_FERO_UNFOCUSED => {
                         self.focused = false;
                         events.push(Event::Focused(false));
                     }
@@ -996,12 +1037,12 @@ impl PlatformWindow {
                             ElementState::Released
                         },
                     }),
-                    0x010D => {
+                    0x010D | WM_FERO_IME_START => {
                         if self.ime_allowed {
                             events.push(Event::Ime(ImeEvent::Enabled));
                         }
                     }
-                    0x010E => {
+                    0x010E | WM_FERO_IME_END => {
                         if self.ime_allowed {
                             events.push(Event::Ime(ImeEvent::Disabled));
                         }
@@ -1078,9 +1119,7 @@ impl PlatformWindow {
                     _ => {}
                 }
                 let _ = TranslateMessage(&msg as *const Msg);
-                if !opens_menu(&msg) {
-                    let _ = DispatchMessageW(&msg as *const Msg);
-                }
+                let _ = DispatchMessageW(&msg as *const Msg);
             }
             let mut r = Rect {
                 left: 0,
