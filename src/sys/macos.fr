@@ -1191,6 +1191,21 @@ impl PlatformWindow {
         }
     }
 
+    pub(crate) fn set_visible(&mut self, visible: bool) {
+        unsafe {
+            let _pool = AutoreleasePool::new();
+            if visible {
+                msg1_void_id(
+                    self.ns_window,
+                    sel(b"makeKeyAndOrderFront:\0"),
+                    ptr::null_mut(),
+                );
+            } else {
+                msg1_void_id(self.ns_window, sel(b"orderOut:\0"), ptr::null_mut());
+            }
+        }
+    }
+
     pub(crate) fn set_fullscreen(&mut self, fullscreen: bool) {
         if self.fullscreen == fullscreen {
             return;

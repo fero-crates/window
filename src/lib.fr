@@ -84,6 +84,8 @@ pub struct WindowAttributes {
     pub width: u32,
     /// Initial inner content height in logical points.
     pub height: u32,
+    /// Optional minimum inner content `(width, height)` in logical points enforced during resize.
+    pub min_inner_size: Option<(u32, u32)>,
     /// Whether the user can resize the window.
     pub resizable: bool,
     /// Whether the window is shown immediately upon creation.
@@ -103,6 +105,7 @@ impl Default for WindowAttributes {
             title: "Fero Window".to_string(),
             width: 800,
             height: 600,
+            min_inner_size: None,
             resizable: true,
             visible: true,
             decorated: true,
@@ -118,6 +121,7 @@ impl Default for WindowAttributes {
             title: "Fero Window".to_string(),
             width: 800,
             height: 600,
+            min_inner_size: None,
             resizable: true,
             visible: true,
             decorated: true,
@@ -136,6 +140,12 @@ impl WindowAttributes {
     pub fn with_inner_size(mut self, width: u32, height: u32) -> WindowAttributes {
         self.width = width;
         self.height = height;
+        self
+    }
+
+    /// Sets the minimum inner content `(width, height)` in logical points enforced while resizing.
+    pub fn with_min_inner_size(mut self, width: u32, height: u32) -> WindowAttributes {
+        self.min_inner_size = Some((width.max(1), height.max(1)));
         self
     }
 
@@ -247,6 +257,11 @@ impl Window {
     /// Updates the window's title bar text.
     pub fn set_title(&mut self, title: &str) {
         self.inner.set_title(title);
+    }
+
+    /// Shows (`true`) or hides (`false`) the window.
+    pub fn set_visible(&mut self, visible: bool) {
+        self.inner.set_visible(visible);
     }
 
     /// Returns the window content size in physical pixels (accounting for HiDPI scale factor).

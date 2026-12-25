@@ -1,7 +1,7 @@
 //! Native Windows Win32 (`user32` / `kernel32`) backend with full keyboard & mouse event
 //! translation.
 
-use std::{mem::transmute, ptr};
+use std::{collections::HashMap, mem::transmute, ptr, sync::Mutex};
 
 use crate::{
     WindowAttributes,
@@ -13,11 +13,30 @@ use crate::{
 };
 
 #[repr(C)]
+#[derive(Copy, Clone)]
 struct Rect {
     left: i32,
     top: i32,
     right: i32,
     bottom: i32,
+}
+
+#[repr(C)]
+struct MonitorInfo {
+    cb_size: u32,
+    rc_monitor: Rect,
+    rc_work: Rect,
+    dw_flags: u32,
+}
+
+#[repr(C)]
+struct WindowPlacement {
+    length: u32,
+    flags: u32,
+    show_cmd: u32,
+    pt_min_position: Point,
+    pt_max_position: Point,
+    rc_normal_position: Rect,
 }
 
 /// RAWINPUTDEVICE
@@ -39,6 +58,40 @@ const RAW_INPUT_HEADER_SIZE: u32 = 24;
 struct Point {
     x: i32,
     y: i32,
+}
+
+#[repr(C)]
+struct MinMaxInfo {
+    pt_reserved: Point,
+    pt_max_size: Point,
+    pt_max_position: Point,
+    pt_min_track_size: Point,
+    pt_max_track_size: Point,
+}
+
+static MIN_INNER_SIZES: Mutex<Option<HashMap<usize, (u32, u32)>>> = Mutex::new(None);
+
+fn set_min_inner_size_for_hwnd(hwnd: *mut u8, size: Option<(u32, u32)>) {
+    if hwnd.is_null() {
+        return;
+    }
+    if let Ok(mut guard) = MIN_INNER_SIZES.lock() {
+        let map = guard.get_or_insert_with(HashMap::new);
+        let key = hwnd as usize;
+        if let Some(sz) = size {
+            map.insert(key, sz);
+        } else {
+            map.remove(&key);
+        }
+    }
+}
+
+fn min_inner_size_for_hwnd(hwnd: *mut u8) -> Option<(u32, u32)> {
+    if hwnd.is_null() {
+        return None;
+    }
+    let guard = MIN_INNER_SIZES.lock().ok()?;
+    guard.as_ref()?.get(&(hwnd as usize)).copied()
 }
 
 #[repr(C)]
@@ -100,6 +153,14 @@ extern "C" {
     fn SetCursor(hcursor: *mut u8) -> *mut u8;
     fn ClipCursor(rect: *const Rect) -> i32;
     fn ClientToScreen(hwnd: *mut u8, point: *mut Point) -> i32;
+    fn ScreenToClient(hwnd: *mut u8, point: *mut Point) -> i32;
+    fn GetCursorPos(point: *mut Point) -> i32;
+    fn IsZoomed(hwnd: *mut u8) -> i32;
+    fn GetWindowLongW(hwnd: *mut u8, index: i32) -> i32;
+    fn SetWindowLongW(hwnd: *mut u8, index: i32, new_long: i32) -> i32;
+    fn GetWindowPlacement(hwnd: *mut u8, lpwndpl: *mut WindowPlacement) -> i32;
+    fn MonitorFromWindow(hwnd: *mut u8, flags: u32) -> *mut u8;
+    fn GetMonitorInfoW(hmonitor: *mut u8, lpmi: *mut MonitorInfo) -> i32;
     fn RegisterRawInputDevices(devices: *const RawInputDevice, count: u32, size: u32) -> i32;
     fn GetRawInputData(
         raw: *mut u8,
@@ -390,6 +451,30 @@ extern "C" fn wnd_proc(hwnd: *mut u8, msg: u32, wp: usize, lp: isize) -> isize {
         // IME layout switches and Alt+Tab normally.
         return 0;
     }
+    if msg == 0x0024 && lp != 0 {
+        // WM_GETMINMAXINFO: enforce logical minimum inner client size (DPI- & frame-aware).
+        if let Some((min_lw, min_lh)) = min_inner_size_for_hwnd(hwnd) {
+            unsafe {
+                let style = GetWindowLongW(hwnd, -16) as u32;
+                // Do not clamp borderless fullscreen popup windows.
+                if (style & 0x8000_0000) == 0 {
+                    let dpi = dpi_for_hwnd(hwnd);
+                    let scale = (dpi as f64) / (USER_DEFAULT_SCREEN_DPI as f64);
+                    let mut r = Rect {
+                        left: 0,
+                        top: 0,
+                        right: ((min_lw as f64) * scale).round().max(1.0) as i32,
+                        bottom: ((min_lh as f64) * scale).round().max(1.0) as i32,
+                    };
+                    adjust_window_rect(&mut r, style, dpi);
+                    let mmi = &mut *(lp as *mut MinMaxInfo);
+                    mmi.pt_min_track_size.x = r.right - r.left;
+                    mmi.pt_min_track_size.y = r.bottom - r.top;
+                    return 0;
+                }
+            }
+        }
+    }
     if msg == 0x02E0 {
         // WM_DPICHANGED: move/resize to the rectangle Windows suggests for the new DPI so the
         // window keeps its logical size when dragged between monitors.
@@ -549,6 +634,11 @@ pub(crate) struct PlatformWindow {
     /// First half of a character which `WM_CHAR` reports in two messages.
     high_surrogate: u32,
     fullscreen: bool,
+    windowed_style: u32,
+    windowed_ex_style: u32,
+    windowed_rect: Rect,
+    windowed_maximized: bool,
+    cursor_icon: CursorIcon,
     ime_allowed: bool,
     pending_events: Vec<Event>,
     closed: bool,
@@ -574,7 +664,7 @@ impl PlatformWindow {
                 cb_wnd_extra: 0,
                 h_instance: hinstance,
                 h_icon: ptr::null_mut(),
-                h_cursor: ptr::null_mut(),
+                h_cursor: LoadCursorW(ptr::null_mut(), 32512 as *const u16),
                 hbr_background: ptr::null_mut(),
                 lpsz_menu_name: ptr::null(),
                 lpsz_class_name: class_name.as_ptr(),
@@ -621,6 +711,9 @@ impl PlatformWindow {
                     "CreateWindowExW returned null".to_string(),
                 ));
             }
+            if let Some(min_sz) = attrs.min_inner_size {
+                set_min_inner_size_for_hwnd(hwnd, Some(min_sz));
+            }
             // Enable native Win32 file drag-and-drop (WM_DROPFILES) via shell32.dll
             let shell32 = LoadLibraryA(b"shell32.dll\0".as_ptr());
             if !shell32.is_null() {
@@ -663,6 +756,16 @@ impl PlatformWindow {
                 last_cursor: None,
                 high_surrogate: 0,
                 fullscreen: false,
+                windowed_style: style,
+                windowed_ex_style: 0,
+                windowed_rect: Rect {
+                    left: 100,
+                    top: 100,
+                    right: 100 + (rect.right - rect.left),
+                    bottom: 100 + (rect.bottom - rect.top),
+                },
+                windowed_maximized: false,
+                cursor_icon: CursorIcon::Default,
                 ime_allowed: true,
                 pending_events: Vec::new(),
                 closed: false,
@@ -718,16 +821,37 @@ impl PlatformWindow {
     }
 
     pub(crate) fn set_cursor_icon(&mut self, icon: CursorIcon) {
-        let idc: usize = match icon {
-            CursorIcon::Default => 32512,                     // IDC_ARROW
-            CursorIcon::Pointer => 32649,                     // IDC_HAND
-            CursorIcon::Text => 32513,                        // IDC_IBEAM
-            CursorIcon::ResizeH => 32644,                     // IDC_SIZEWE
-            CursorIcon::ResizeV => 32645,                     // IDC_SIZENS
-            CursorIcon::ResizeNwSe => 32642,                  // IDC_SIZENWSE
-            CursorIcon::Grab | CursorIcon::Grabbing => 32646, // IDC_SIZEALL
-        };
+        if self.cursor_icon == icon && icon == CursorIcon::Default {
+            return;
+        }
+        self.cursor_icon = icon;
+        // Only override the OS cursor while the pointer is inside the client area so Win32's
+        // native non-client resize arrows (`HTLEFT`/`HTRIGHT`/`HTBOTTOMRIGHT`, etc.) remain
+        // intact when hovering over window borders.
         unsafe {
+            let mut pt = Point { x: 0, y: 0 };
+            let mut cr = Rect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetCursorPos(&mut pt as *mut Point) != 0
+                && ScreenToClient(self.hwnd, &mut pt as *mut Point) != 0
+                && GetClientRect(self.hwnd, &mut cr as *mut Rect) != 0
+                && (pt.x < cr.left || pt.x >= cr.right || pt.y < cr.top || pt.y >= cr.bottom)
+            {
+                return;
+            }
+            let idc: usize = match icon {
+                CursorIcon::Default => 32512,                     // IDC_ARROW
+                CursorIcon::Pointer => 32649,                     // IDC_HAND
+                CursorIcon::Text => 32513,                        // IDC_IBEAM
+                CursorIcon::ResizeH => 32644,                     // IDC_SIZEWE
+                CursorIcon::ResizeV => 32645,                     // IDC_SIZENS
+                CursorIcon::ResizeNwSe => 32642,                  // IDC_SIZENWSE
+                CursorIcon::Grab | CursorIcon::Grabbing => 32646, // IDC_SIZEALL
+            };
             let hc = LoadCursorW(ptr::null_mut(), idc as *const u16);
             if !hc.is_null() {
                 let _ = SetCursor(hc);
@@ -794,10 +918,116 @@ impl PlatformWindow {
         }
     }
 
+    pub(crate) fn set_visible(&mut self, visible: bool) {
+        if !self.hwnd.is_null() {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, if visible { 5 } else { 0 });
+            }
+        }
+    }
+
     pub(crate) fn set_fullscreen(&mut self, fullscreen: bool) {
+        if self.fullscreen == fullscreen {
+            return;
+        }
         self.fullscreen = fullscreen;
+        // True borderless fullscreen (WS_POPUP spanning the active monitor) and clean restoration
+        // of the resizable overlapped windowed frame when returning to windowed mode.
+        const GWL_STYLE: i32 = -16;
+        const GWL_EXSTYLE: i32 = -20;
+        const WS_POPUP: u32 = 0x8000_0000;
+        const WS_VISIBLE: u32 = 0x1000_0000;
+        const WS_CHROME_MASK: u32 = 0x01CF_0000; // WS_MAXIMIZE | WS_OVERLAPPEDWINDOW (CAPTION|SYSMENU|THICKFRAME|MIN|MAX)
+        const WS_EX_DLGMODALFRAME: u32 = 0x0000_0001;
+        const WS_EX_WINDOWEDGE: u32 = 0x0000_0100;
+        const WS_EX_CLIENTEDGE: u32 = 0x0000_0200;
+        const WS_EX_STATICEDGE: u32 = 0x0002_0000;
+        const MONITOR_DEFAULTTONEAREST: u32 = 2;
+        const SWP_FRAMECHANGED: u32 = 0x0020;
+        const SWP_NOOWNERZORDER: u32 = 0x0200;
+        const SWP_NOZORDER: u32 = 0x0004;
+
         unsafe {
-            let _ = ShowWindow(self.hwnd, if fullscreen { 3 } else { 1 }); // SW_MAXIMIZE / SW_SHOWNORMAL
+            if fullscreen {
+                let cur_style = GetWindowLongW(self.hwnd, GWL_STYLE) as u32;
+                let cur_ex = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
+                self.windowed_style = cur_style;
+                self.windowed_ex_style = cur_ex;
+                self.windowed_maximized = IsZoomed(self.hwnd) != 0;
+
+                // Capture the normal (non-maximized) outer bounds so exiting fullscreen restores
+                // the exact previous windowed size & position.
+                let mut wp = WindowPlacement {
+                    length: std::mem::size_of::<WindowPlacement>() as u32,
+                    flags: 0,
+                    show_cmd: 0,
+                    pt_min_position: Point { x: 0, y: 0 },
+                    pt_max_position: Point { x: 0, y: 0 },
+                    rc_normal_position: self.windowed_rect,
+                };
+                if GetWindowPlacement(self.hwnd, &mut wp as *mut WindowPlacement) != 0 {
+                    self.windowed_rect = wp.rc_normal_position;
+                } else {
+                    let _ = GetWindowRect(self.hwnd, &mut self.windowed_rect as *mut Rect);
+                }
+
+                let hmon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MonitorInfo {
+                    cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+                    rc_monitor: Rect {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    },
+                    rc_work: Rect {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    },
+                    dw_flags: 0,
+                };
+                if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi as *mut MonitorInfo) != 0 {
+                    let mr = mi.rc_monitor;
+                    let borderless_style = (cur_style & !WS_CHROME_MASK) | WS_POPUP | WS_VISIBLE;
+                    let borderless_ex = cur_ex
+                        & !(WS_EX_DLGMODALFRAME
+                            | WS_EX_WINDOWEDGE
+                            | WS_EX_CLIENTEDGE
+                            | WS_EX_STATICEDGE);
+                    let _ = SetWindowLongW(self.hwnd, GWL_STYLE, borderless_style as i32);
+                    let _ = SetWindowLongW(self.hwnd, GWL_EXSTYLE, borderless_ex as i32);
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        ptr::null_mut(), // HWND_TOP
+                        mr.left,
+                        mr.top,
+                        mr.right - mr.left,
+                        mr.bottom - mr.top,
+                        SWP_FRAMECHANGED | SWP_NOOWNERZORDER,
+                    );
+                } else {
+                    let _ = ShowWindow(self.hwnd, 3); // SW_MAXIMIZE fallback
+                }
+            } else {
+                let restore_style = (self.windowed_style & !WS_POPUP) | WS_VISIBLE;
+                let _ = SetWindowLongW(self.hwnd, GWL_STYLE, restore_style as i32);
+                let _ = SetWindowLongW(self.hwnd, GWL_EXSTYLE, self.windowed_ex_style as i32);
+                let r = self.windowed_rect;
+                let rw = (r.right - r.left).max(320);
+                let rh = (r.bottom - r.top).max(240);
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    ptr::null_mut(),
+                    r.left,
+                    r.top,
+                    rw,
+                    rh,
+                    SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER,
+                );
+                let _ = ShowWindow(self.hwnd, if self.windowed_maximized { 3 } else { 1 });
+            }
         }
     }
 
@@ -858,6 +1088,7 @@ impl PlatformWindow {
     pub(crate) fn close(&mut self) {
         self.closed = true;
         if !self.hwnd.is_null() {
+            set_min_inner_size_for_hwnd(self.hwnd, None);
             unsafe {
                 let _ = DestroyWindow(self.hwnd);
             }
@@ -1168,6 +1399,7 @@ impl Drop for PlatformWindow {
         // A close request only marks the window closed; the HWND is destroyed here (or in
         // `close`), so dropping the window after `Event::CloseRequested` takes it off screen.
         if !self.hwnd.is_null() {
+            set_min_inner_size_for_hwnd(self.hwnd, None);
             unsafe {
                 let _ = DestroyWindow(self.hwnd);
             }

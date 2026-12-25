@@ -2655,6 +2655,8 @@ impl PlatformWindow {
         }
     }
 
+    pub(crate) fn set_visible(&mut self, _visible: bool) {}
+
     pub(crate) fn set_fullscreen(&mut self, fullscreen: bool) {
         self.fullscreen = fullscreen;
         if let LinuxBackend::Wayland {

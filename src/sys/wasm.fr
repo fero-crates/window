@@ -752,6 +752,8 @@ impl PlatformWindow {
         }
     }
 
+    pub(crate) fn set_visible(&mut self, _visible: bool) {}
+
     pub(crate) fn set_fullscreen(&mut self, fullscreen: bool) {
         if fullscreen {
             let _ = self.canvas.call("requestFullscreen", &[]);
