@@ -66,7 +66,7 @@ impl Modifiers {
         match key {
             KeyCode::ShiftLeft | KeyCode::ShiftRight => self.shift = held,
             KeyCode::ControlLeft | KeyCode::ControlRight => self.ctrl = held,
-            KeyCode::AltLeft => self.alt = held,
+            KeyCode::AltLeft | KeyCode::AltRight => self.alt = held,
             KeyCode::MetaLeft | KeyCode::MetaRight => self.meta = held,
             _ => {}
         }
@@ -446,4 +446,27 @@ pub struct GamepadState {
     pub right_trigger: f32,
     /// Bitmask of currently pressed standard buttons (`1 << idx`).
     pub buttons: u32,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::{ElementState, KeyCode, Modifiers};
+
+    #[test]
+    fn modifiers_after_updates_left_and_right_keys() {
+        let base = Modifiers::default();
+        let m = base.after(KeyCode::AltRight, ElementState::Pressed);
+        assert!(m.alt);
+        assert!(!m.after(KeyCode::AltRight, ElementState::Released).alt);
+
+        let m = base.after(KeyCode::AltLeft, ElementState::Pressed);
+        assert!(m.alt);
+        assert!(!m.after(KeyCode::AltLeft, ElementState::Released).alt);
+
+        let m = base
+            .after(KeyCode::ShiftRight, ElementState::Pressed)
+            .after(KeyCode::ControlRight, ElementState::Pressed)
+            .after(KeyCode::MetaRight, ElementState::Pressed);
+        assert!(m.shift && m.ctrl && m.meta && !m.alt);
+    }
 }

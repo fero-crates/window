@@ -31,6 +31,8 @@
 
 #![deny(missing_docs)]
 
+use std::collections::VecDeque;
+
 mod error;
 mod event;
 mod sys;
@@ -43,6 +45,19 @@ pub use event::{
 use sys::PlatformWindow;
 
 /// Access to the OS system clipboard.
+///
+/// # Examples
+///
+/// ```fero,no_run
+/// use window::Clipboard;
+///
+/// fn main() -> window::WindowResult<()> {
+///     Clipboard::set_text("Hello from Fero")?;
+///     let contents = Clipboard::get_text()?;
+///     assert_eq!(contents, "Hello from Fero");
+///     Ok(())
+/// }
+/// ```
 pub struct Clipboard;
 
 impl Clipboard {
@@ -76,6 +91,21 @@ impl GamepadState {
 }
 
 /// Configuration options for creating a [`Window`].
+///
+/// # Examples
+///
+/// ```fero
+/// use window::WindowAttributes;
+///
+/// let attrs = WindowAttributes::default()
+///     .with_title("Editor")
+///     .with_inner_size(1280, 720)
+///     .with_min_inner_size(640, 480)
+///     .with_resizable(true);
+/// assert_eq!(attrs.title, "Editor");
+/// assert_eq!((attrs.width, attrs.height), (1280, 720));
+/// assert_eq!(attrs.min_inner_size, Some((640, 480)));
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowAttributes {
     /// Window title bar text.
@@ -191,10 +221,18 @@ pub struct WindowSize {
     pub scale_factor: f64,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn wait_sleep() {
+    std::thread::sleep(std::time::Duration::from_millis(4));
+}
+
+#[cfg(target_arch = "wasm32")]
+fn wait_sleep() {}
+
 /// An OS-native graphical window with an integrated event pump and raw graphics handle.
 pub struct Window {
     inner: PlatformWindow,
-    pending: Vec<Event>,
+    pending: VecDeque<Event>,
 }
 
 impl Window {
@@ -203,13 +241,16 @@ impl Window {
         let inner = PlatformWindow::new(&attrs)?;
         Ok(Window {
             inner,
-            pending: Vec::new(),
+            pending: VecDeque::new(),
         })
     }
 
     /// Polls all currently queued OS events without blocking.
     pub fn poll_events(&mut self) -> Vec<Event> {
-        let mut out = std::mem::take(&mut self.pending);
+        let mut out = Vec::with_capacity(self.pending.len());
+        while let Some(ev) = self.pending.pop_front() {
+            out.push(ev);
+        }
         out.extend(self.inner.poll_events());
         out
     }
@@ -221,11 +262,37 @@ impl Window {
     /// [`Window::poll_events`] cannot return until the mouse button is released. Using this
     /// method allows games and UI applications to reconfigure their swapchain and re-render
     /// smoothly in real time on every resize step.
+    ///
+    /// # Examples
+    ///
+    /// ```fero,no_run
+    /// use window::{Event, Window, WindowAttributes, WindowSize};
+    ///
+    /// fn main() -> window::WindowResult<()> {
+    ///     let mut win = Window::new(WindowAttributes::default().with_title("Live Resize"))?;
+    ///     let mut running = true;
+    ///     while running {
+    ///         let events = win.poll_events_live(|size: WindowSize| {
+    ///             // Reconfigure swapchain and redraw at `(size.physical_width, size.physical_height)`.
+    ///             let _ = size;
+    ///         });
+    ///         for ev in events {
+    ///             if matches!(ev, Event::CloseRequested) {
+    ///                 running = false;
+    ///             }
+    ///         }
+    ///     }
+    ///     Ok(())
+    /// }
+    /// ```
     pub fn poll_events_live<F>(&mut self, mut on_live_resize: F) -> Vec<Event>
     where
         F: FnMut(WindowSize),
     {
-        let mut out = std::mem::take(&mut self.pending);
+        let mut out = Vec::with_capacity(self.pending.len());
+        while let Some(ev) = self.pending.pop_front() {
+            out.push(ev);
+        }
         let batch = sys::with_live_resize_hook(&mut on_live_resize, || self.inner.poll_events());
         out.extend(batch);
         out
@@ -234,18 +301,20 @@ impl Window {
     /// Waits for and returns the next [`Event`], or `None` once the window has closed.
     pub fn wait_event(&mut self) -> Option<Event> {
         loop {
-            if !self.pending.is_empty() {
-                return Some(self.pending.remove(0));
+            if let Some(ev) = self.pending.pop_front() {
+                return Some(ev);
             }
             if self.inner.is_closed() {
                 return None;
             }
             let batch = self.inner.poll_events();
             if !batch.is_empty() {
-                self.pending = batch;
-                return Some(self.pending.remove(0));
+                self.pending.extend(batch);
+                if let Some(ev) = self.pending.pop_front() {
+                    return Some(ev);
+                }
             }
-            std::thread::sleep(std::time::Duration::from_millis(4));
+            wait_sleep();
         }
     }
 

@@ -6,12 +6,13 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[cfg(feature = "gamepad")]
+use crate::event::{GamepadId, GamepadState};
 use crate::{
     WindowAttributes,
     error::{WindowError, WindowResult},
     event::{
-        CursorIcon, ElementState, Event, GamepadId, GamepadState, ImeEvent, KeyCode, Modifiers,
-        MouseButton, RawWindowHandle,
+        CursorIcon, ElementState, Event, ImeEvent, KeyCode, Modifiers, MouseButton, RawWindowHandle,
     },
 };
 

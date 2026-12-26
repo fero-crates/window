@@ -1,29 +1,34 @@
 //! Platform-specific native window backends.
 
-use std::sync::Mutex;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use std::cell::Cell;
 
 use crate::WindowSize;
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 #[derive(Copy, Clone)]
 struct LiveResizeHook {
     ctx: usize,
     call: fn(usize, WindowSize),
 }
 
-static LIVE_RESIZE_HOOK: Mutex<Option<LiveResizeHook>> = Mutex::new(None);
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[thread_local]
+static LIVE_RESIZE_HOOK: Cell<Option<LiveResizeHook>> = Cell::new(None);
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 struct LiveResizeGuard {
     prev: Option<LiveResizeHook>,
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 impl Drop for LiveResizeGuard {
     fn drop(&mut self) {
-        if let Ok(mut g) = LIVE_RESIZE_HOOK.lock() {
-            *g = self.prev;
-        }
+        let _ = LIVE_RESIZE_HOOK.try_with(|c| c.set(self.prev));
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn live_resize_trampoline<F: FnMut(WindowSize)>(ctx: usize, size: WindowSize) {
     unsafe {
         let cb = &mut *(ctx as *mut F);
@@ -31,6 +36,7 @@ fn live_resize_trampoline<F: FnMut(WindowSize)>(ctx: usize, size: WindowSize) {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(crate) fn with_live_resize_hook<F, R, Run>(on_resize: &mut F, run: Run) -> R
 where
     F: FnMut(WindowSize),
@@ -40,40 +46,53 @@ where
         ctx: (on_resize as *mut F) as usize,
         call: live_resize_trampoline::<F>,
     };
-    let prev = LIVE_RESIZE_HOOK
-        .lock()
-        .ok()
-        .and_then(|mut g| g.replace(hook));
+    let prev = LIVE_RESIZE_HOOK.replace(Some(hook));
     let _guard = LiveResizeGuard { prev };
+    run()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub(crate) fn with_live_resize_hook<F, R, Run>(_on_resize: &mut F, run: Run) -> R
+where
+    F: FnMut(WindowSize),
+    Run: FnOnce() -> R,
+{
     run()
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(crate) fn notify_live_resize(size: WindowSize) {
-    let hook = LIVE_RESIZE_HOOK.lock().ok().and_then(|g| *g);
-    if let Some(h) = hook {
+    if let Ok(Some(h)) = LIVE_RESIZE_HOOK.try_with(|c| c.get()) {
         (h.call)(h.ctx, size);
     }
 }
 
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(all(target_os = "macos", feature = "gamepad"))]
+pub(crate) use macos::poll_gamepads;
 #[cfg(target_os = "macos")]
-pub(crate) use macos::{PlatformWindow, clipboard_get_text, clipboard_set_text, poll_gamepads};
+pub(crate) use macos::{PlatformWindow, clipboard_get_text, clipboard_set_text};
 
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
 mod xkb;
+#[cfg(all(target_os = "linux", feature = "gamepad"))]
+pub(crate) use linux::poll_gamepads;
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{PlatformWindow, clipboard_get_text, clipboard_set_text, poll_gamepads};
+pub(crate) use linux::{PlatformWindow, clipboard_get_text, clipboard_set_text};
 
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(all(target_os = "windows", feature = "gamepad"))]
+pub(crate) use windows::poll_gamepads;
 #[cfg(target_os = "windows")]
-pub(crate) use windows::{PlatformWindow, clipboard_get_text, clipboard_set_text, poll_gamepads};
+pub(crate) use windows::{PlatformWindow, clipboard_get_text, clipboard_set_text};
 
 #[cfg(target_arch = "wasm32")]
 mod wasm;
+#[cfg(all(target_arch = "wasm32", feature = "gamepad"))]
+pub(crate) use wasm::poll_gamepads;
 #[cfg(target_arch = "wasm32")]
-pub(crate) use wasm::{PlatformWindow, clipboard_get_text, clipboard_set_text, poll_gamepads};
+pub(crate) use wasm::{PlatformWindow, clipboard_get_text, clipboard_set_text};

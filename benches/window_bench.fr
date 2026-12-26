@@ -1,0 +1,81 @@
+use std::bench::{Bencher, black_box};
+
+use window::{
+    ElementState, Event, GamepadId, GamepadState, KeyCode, Modifiers, WindowAttributes, WindowSize,
+};
+
+#[bench]
+fn bench_window_attributes_builder(b: &mut Bencher) {
+    b.iter(|| {
+        let attrs = WindowAttributes::default()
+            .with_title(black_box("Fero Window Benchmark"))
+            .with_inner_size(black_box(1280), black_box(720))
+            .with_min_inner_size(black_box(640), black_box(480))
+            .with_resizable(true)
+            .with_decorated(true)
+            .with_visible(false);
+        black_box(attrs);
+    });
+}
+
+#[bench]
+fn bench_event_batch_dispatch(b: &mut Bencher) {
+    let events = vec![
+        Event::CursorMoved { x: 120.0, y: 240.0 },
+        Event::MouseMotion { dx: 4.5, dy: -2.0 },
+        Event::KeyboardInput {
+            key: KeyCode::KeyW,
+            state: ElementState::Pressed,
+            modifiers: Modifiers {
+                shift: true,
+                ctrl: false,
+                alt: false,
+                meta: false,
+            },
+        },
+        Event::CharInput('W'),
+        Event::Resized {
+            width: 1920,
+            height: 1080,
+        },
+        Event::RedrawRequested,
+    ];
+    b.iter(|| {
+        let mut score = 0usize;
+        for ev in black_box(&events) {
+            match ev {
+                Event::CursorMoved { .. } => score += 1,
+                Event::MouseMotion { .. } => score += 2,
+                Event::KeyboardInput { .. } => score += 3,
+                Event::CharInput(_) => score += 4,
+                Event::Resized { .. } => score += 5,
+                Event::RedrawRequested => score += 6,
+                _ => {}
+            }
+        }
+        black_box(score);
+    });
+}
+
+#[bench]
+fn bench_gamepad_and_window_size_snapshots(b: &mut Bencher) {
+    b.iter(|| {
+        let gp = GamepadState {
+            id: GamepadId(0),
+            name: "Controller".to_string(),
+            left_stick: (black_box(0.5), black_box(-0.25)),
+            right_stick: (0.0, 0.0),
+            left_trigger: 0.75,
+            right_trigger: 0.0,
+            buttons: 0b1011,
+        };
+        let sz = WindowSize {
+            physical_width: 2560,
+            physical_height: 1440,
+            logical_width: 1280,
+            logical_height: 720,
+            scale_factor: 2.0,
+        };
+        black_box((gp, sz));
+    });
+}

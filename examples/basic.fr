@@ -1,0 +1,88 @@
+//! Basic native window and input event loop example for `window`.
+//!
+//! Demonstrates:
+//! - Window configuration via [`WindowAttributes`]
+//! - Live-resize callbacks via [`Window::poll_events_live`]
+//! - Keyboard, mouse, IME, and system clipboard handling
+//!
+//! Run with:
+//! ```sh
+//! fero run --example basic
+//! ```
+
+use std::time::Duration;
+
+use window::{
+    Clipboard, ElementState, Event, ImeEvent, KeyCode, Window, WindowAttributes, WindowResult,
+    WindowSize,
+};
+
+fn main() -> WindowResult<()> {
+    let attrs = WindowAttributes::default()
+        .with_title("Fero Window Example (Esc to quit, Ctrl+C to copy)")
+        .with_inner_size(960, 600)
+        .with_min_inner_size(480, 320)
+        .with_resizable(true);
+    let mut win = Window::new(attrs)?;
+    win.set_ime_allowed(true);
+    win.set_ime_cursor_area(40, 40, 2, 20);
+
+    let (pw, ph) = win.inner_size();
+    let (lw, lh) = win.logical_size();
+    println!(
+        "Created window: physical={}x{}, logical={}x{}, scale={:.2}",
+        pw,
+        ph,
+        lw,
+        lh,
+        win.scale_factor()
+    );
+
+    let mut running = true;
+    while running {
+        let events = win.poll_events_live(|size: WindowSize| {
+            println!(
+                "Live resize: physical={}x{}, logical={}x{}, scale={:.2}",
+                size.physical_width,
+                size.physical_height,
+                size.logical_width,
+                size.logical_height,
+                size.scale_factor
+            );
+        });
+
+        for event in events {
+            match event {
+                Event::CloseRequested => running = false,
+                Event::KeyboardInput {
+                    key: KeyCode::Escape,
+                    state: ElementState::Pressed,
+                    ..
+                } => running = false,
+                Event::KeyboardInput {
+                    key: KeyCode::KeyC,
+                    state: ElementState::Pressed,
+                    modifiers,
+                } if modifiers.ctrl || modifiers.meta => {
+                    if let Err(e) = Clipboard::set_text("Copied from Fero window example") {
+                        eprintln!("Clipboard copy failed: {}", e);
+                    }
+                }
+                Event::Resized { width, height } => {
+                    println!("Resized to {}x{} physical pixels", width, height);
+                }
+                Event::Ime(ImeEvent::Commit(text)) => {
+                    println!("IME commit: {}", text);
+                }
+                Event::CharInput(ch) => {
+                    println!("Char: {:?}", ch);
+                }
+                _ => {}
+            }
+        }
+
+        std::thread::sleep(Duration::from_millis(8));
+    }
+
+    Ok(())
+}

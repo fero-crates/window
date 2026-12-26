@@ -10,15 +10,17 @@ use std::{
     },
 };
 
+#[cfg(feature = "gamepad")]
+use crate::event::{GamepadId, GamepadState};
 use crate::{
     WindowAttributes,
     error::{WindowError, WindowResult},
     event::{
-        CursorIcon, ElementState, Event, GamepadId, GamepadState, ImeEvent, KeyCode, Modifiers,
-        MouseButton, RawWindowHandle,
+        CursorIcon, ElementState, Event, ImeEvent, KeyCode, Modifiers, MouseButton, RawWindowHandle,
     },
 };
 
+#[cfg(feature = "gamepad")]
 extern "C" {
     fn dlopen(filename: *const u8, flags: i32) -> *mut u8;
 }
@@ -559,7 +561,7 @@ pub(crate) fn clipboard_set_text(text: &str) -> WindowResult<()> {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(feature = "gamepad")]
 pub(crate) fn poll_gamepads() -> Vec<GamepadState> {
     let mut out = Vec::new();
     unsafe {

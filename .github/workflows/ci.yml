@@ -43,15 +43,29 @@ jobs:
         if: runner.os != 'Windows'
         run: fero fmt --check
 
+      - name: Check all targets
+        run: |
+          fero check --all-targets -D warnings
+          fero check --all-targets --all-features -D warnings
+
       - name: Run tests (Linux Xvfb)
         if: runner.os == 'Linux'
         env:
           FERO_WINDOW_REQUIRE_DISPLAY: "1"
-        run: xvfb-run -a fero test --check -D warnings
+        run: |
+          xvfb-run -a fero test --check -D warnings
+          xvfb-run -a fero test --all-features --check -D warnings
+          fero test --no-default-features --check -D warnings
 
       - name: Run tests (macOS / Windows)
         if: runner.os != 'Linux'
-        run: fero test --check -D warnings
+        run: |
+          fero test --check -D warnings
+          fero test --all-features --check -D warnings
+          fero test --no-default-features --check -D warnings
+
+      - name: Check benchmarks
+        run: fero bench --no-run --all-features --check -D warnings
 
       - name: Type with an input method (Linux)
         if: runner.os == 'Linux'
@@ -73,5 +87,7 @@ jobs:
           fero check -D warnings --target windows-x64
           fero check -D warnings --target js-wasm32
           fero check -D warnings --no-default-features --target linux-x64
+          fero check -D warnings --no-default-features --target windows-x64
+          fero check -D warnings --no-default-features --target js-wasm32
           fero check -D warnings --no-default-features -F wayland --target linux-x64
           fero check -D warnings --no-default-features -F x11 --target linux-x64

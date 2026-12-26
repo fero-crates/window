@@ -1,14 +1,17 @@
 //! Native Windows Win32 (`user32` / `kernel32`) backend with full keyboard & mouse event
 //! translation.
 
+#[cfg(feature = "gamepad")]
+use std::sync::OnceLock;
 use std::{collections::HashMap, mem::transmute, ptr, sync::Mutex};
 
+#[cfg(feature = "gamepad")]
+use crate::event::{GamepadId, GamepadState};
 use crate::{
     WindowAttributes,
     error::{WindowError, WindowResult},
     event::{
-        CursorIcon, ElementState, Event, GamepadId, GamepadState, ImeEvent, KeyCode, Modifiers,
-        MouseButton, RawWindowHandle,
+        CursorIcon, ElementState, Event, ImeEvent, KeyCode, Modifiers, MouseButton, RawWindowHandle,
     },
 };
 
@@ -196,6 +199,13 @@ extern "C" {
     fn SetClipboardData(format: u32, hmem: *mut u8) -> *mut u8;
 }
 
+#[cfg(feature = "gamepad")]
+#[link(name = "kernel32")]
+extern "C" {
+    fn FreeLibrary(module: *mut u8) -> i32;
+}
+
+#[cfg(feature = "gamepad")]
 #[repr(C)]
 struct XInputGamepad {
     buttons: u16,
@@ -207,11 +217,15 @@ struct XInputGamepad {
     thumb_ry: i16,
 }
 
+#[cfg(feature = "gamepad")]
 #[repr(C)]
 struct XInputState {
     packet_number: u32,
     gamepad: XInputGamepad,
 }
+
+#[cfg(feature = "gamepad")]
+static XINPUT_GET_STATE: OnceLock<Option<usize>> = OnceLock::new();
 
 #[repr(C)]
 struct CompositionForm {
@@ -285,22 +299,29 @@ pub(crate) fn clipboard_set_text(text: &str) -> WindowResult<()> {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(feature = "gamepad")]
 pub(crate) fn poll_gamepads() -> Vec<GamepadState> {
     let mut out = Vec::new();
-    unsafe {
+    let sym_addr = *XINPUT_GET_STATE.get_or_init(|| unsafe {
         let mut dll = LoadLibraryA(b"xinput1_4.dll\0".as_ptr());
         if dll.is_null() {
             dll = LoadLibraryA(b"xinput9_1_0.dll\0".as_ptr());
         }
         if dll.is_null() {
-            return out;
+            return None;
         }
         let sym = GetProcAddress(dll, b"XInputGetState\0".as_ptr());
         if sym.is_null() {
-            return out;
+            let _ = FreeLibrary(dll);
+            return None;
         }
-        let get_state: extern "C" fn(u32, *mut XInputState) -> u32 = transmute(sym);
+        Some(sym as usize)
+    });
+    let Some(addr) = sym_addr else {
+        return out;
+    };
+    unsafe {
+        let get_state: extern "C" fn(u32, *mut XInputState) -> u32 = transmute(addr as *mut u8);
         for idx in 0..4u32 {
             let mut st: XInputState = std::mem::zeroed();
             if get_state(idx, &mut st as *mut XInputState) == 0 {

@@ -63,7 +63,7 @@ fn macos_off_main_thread_returns_clean_error() {
     assert!(matches!(res, Err(WindowError::Platform(_))));
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", any(feature = "x11", feature = "wayland")))]
 #[test]
 fn linux_window_lifecycle_under_display() {
     if std::env::var("DISPLAY").is_err() && std::env::var("WAYLAND_DISPLAY").is_err() {

@@ -4,6 +4,8 @@
 //! `pointer-constraints` + `relative-pointer` protocols and cursors come from the user's
 //! theme via `libwayland-cursor`.
 
+// Covers optional X11/Wayland FFI bindings and protocol interface tables when individual Linux
+// backend features (`x11` or `wayland`) are disabled.
 #![allow(dead_code)]
 
 use std::{
@@ -14,12 +16,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "gamepad")]
+use crate::event::{GamepadId, GamepadState};
 use crate::{
     WindowAttributes,
     error::{WindowError, WindowResult},
     event::{
-        CursorIcon, ElementState, Event, GamepadId, GamepadState, ImeEvent, KeyCode, Modifiers,
-        MouseButton, RawWindowHandle,
+        CursorIcon, ElementState, Event, ImeEvent, KeyCode, Modifiers, MouseButton, RawWindowHandle,
     },
 };
 
@@ -89,6 +92,7 @@ pub(crate) fn clipboard_set_text(text: &str) -> WindowResult<()> {
     ))
 }
 
+#[cfg(feature = "gamepad")]
 #[repr(C)]
 struct LinuxJsEvent {
     time: u32,
@@ -97,6 +101,7 @@ struct LinuxJsEvent {
     number: u8,
 }
 
+#[cfg(feature = "gamepad")]
 pub(crate) fn poll_gamepads() -> Vec<GamepadState> {
     let mut out = Vec::new();
     const O_RDONLY_NONBLOCK: i32 = 0x800;
@@ -1719,6 +1724,7 @@ type FnXWarpPointer = extern "C" fn(*mut u8, u64, u64, i32, i32, u32, u32, i32, 
 type FnXFixesCursor = extern "C" fn(*mut u8, u64);
 type FnXCreateFontCursor = extern "C" fn(*mut u8, u32) -> u64;
 type FnXDefineCursor = extern "C" fn(*mut u8, u64, u64) -> i32;
+type FnXFreeCursor = extern "C" fn(*mut u8, u64) -> i32;
 type FnXLookupString = extern "C" fn(*mut u8, *mut u8, i32, *mut u64, *mut u8) -> i32;
 type FnXutf8LookupString = extern "C" fn(*mut u8, *mut u8, *mut u8, i32, *mut u64, *mut i32) -> i32;
 type FnXFilterEvent = extern "C" fn(*mut u8, u64) -> i32;
@@ -1866,6 +1872,7 @@ impl X11Input {
 enum LinuxBackend {
     X11 {
         lib: *mut u8,
+        xfixes_lib: *mut u8,
         display: *mut u8,
         window: u64,
         wm_delete_window: u64,
@@ -1884,6 +1891,7 @@ enum LinuxBackend {
         show_cursor: Option<FnXFixesCursor>,
         create_font_cursor: Option<FnXCreateFontCursor>,
         define_cursor: Option<FnXDefineCursor>,
+        free_cursor: Option<FnXFreeCursor>,
         destroy_window: FnXDestroyWindow,
         close_display: FnXCloseDisplay,
     },
@@ -2211,8 +2219,10 @@ impl PlatformWindow {
             ));
         }
         unsafe {
-            let lib = dlopen_x11();
-            if lib.is_null() {
+            // Prefer native Wayland when a Wayland session is active so XWayland sessions open
+            // a native Wayland surface instead of falling back through XWayland.
+            let prefer_wayland = matches!(std::env::var("WAYLAND_DISPLAY"), Ok(v) if !v.is_empty());
+            if prefer_wayland {
                 if let Some(wl) = try_open_wayland(attrs) {
                     return Ok(PlatformWindow {
                         backend: wl,
@@ -2228,6 +2238,27 @@ impl PlatformWindow {
                         closed: false,
                         redraw_pending: true,
                     });
+                }
+            }
+            let lib = dlopen_x11();
+            if lib.is_null() {
+                if !prefer_wayland {
+                    if let Some(wl) = try_open_wayland(attrs) {
+                        return Ok(PlatformWindow {
+                            backend: wl,
+                            width: attrs.width,
+                            height: attrs.height,
+                            focused: attrs.visible,
+                            cursor_visible: true,
+                            cursor_grabbed: false,
+                            last_cursor: None,
+                            fullscreen: false,
+                            ime_allowed: true,
+                            pending_events: Vec::new(),
+                            closed: false,
+                            redraw_pending: true,
+                        });
+                    }
                 }
                 return Err(WindowError::Platform(
                     "failed to load libX11.so.6 or libwayland-client.so.0".to_string(),
@@ -2250,14 +2281,19 @@ impl PlatformWindow {
             let warp_p = dlsym(lib, b"XWarpPointer\0".as_ptr());
             let font_cursor_p = dlsym(lib, b"XCreateFontCursor\0".as_ptr());
             let define_cursor_p = dlsym(lib, b"XDefineCursor\0".as_ptr());
+            let free_cursor_p = dlsym(lib, b"XFreeCursor\0".as_ptr());
             let xfixes = dlopen(b"libXfixes.so.3\0".as_ptr(), 2);
-            let (hide_p, show_p) = if xfixes.is_null() {
-                (ptr::null_mut(), ptr::null_mut())
+            let (xfixes_lib, hide_p, show_p) = if xfixes.is_null() {
+                (ptr::null_mut(), ptr::null_mut(), ptr::null_mut())
             } else {
-                (
-                    dlsym(xfixes, b"XFixesHideCursor\0".as_ptr()),
-                    dlsym(xfixes, b"XFixesShowCursor\0".as_ptr()),
-                )
+                let hp = dlsym(xfixes, b"XFixesHideCursor\0".as_ptr());
+                let sp = dlsym(xfixes, b"XFixesShowCursor\0".as_ptr());
+                if hp.is_null() && sp.is_null() {
+                    let _ = dlclose(xfixes);
+                    (ptr::null_mut(), ptr::null_mut(), ptr::null_mut())
+                } else {
+                    (xfixes, hp, sp)
+                }
             };
             let dest_p = dlsym(lib, b"XDestroyWindow\0".as_ptr());
             let close_p = dlsym(lib, b"XCloseDisplay\0".as_ptr());
@@ -2277,6 +2313,9 @@ impl PlatformWindow {
                 || dest_p.is_null()
                 || close_p.is_null()
             {
+                if !xfixes_lib.is_null() {
+                    let _ = dlclose(xfixes_lib);
+                }
                 let _ = dlclose(lib);
                 return Err(WindowError::Platform(
                     "missing required X11 symbols in libX11.so.6".to_string(),
@@ -2348,27 +2387,37 @@ impl PlatformWindow {
             } else {
                 Some(transmute(define_cursor_p))
             };
+            let free_cursor: Option<FnXFreeCursor> = if free_cursor_p.is_null() {
+                None
+            } else {
+                Some(transmute(free_cursor_p))
+            };
             let destroy_window: FnXDestroyWindow = transmute(dest_p);
             let close_display: FnXCloseDisplay = transmute(close_p);
 
             let display = open_display(ptr::null());
             if display.is_null() {
+                if !xfixes_lib.is_null() {
+                    let _ = dlclose(xfixes_lib);
+                }
                 let _ = dlclose(lib);
-                if let Some(wl) = try_open_wayland(attrs) {
-                    return Ok(PlatformWindow {
-                        backend: wl,
-                        width: attrs.width,
-                        height: attrs.height,
-                        focused: attrs.visible,
-                        cursor_visible: true,
-                        cursor_grabbed: false,
-                        last_cursor: None,
-                        fullscreen: false,
-                        ime_allowed: true,
-                        pending_events: Vec::new(),
-                        closed: false,
-                        redraw_pending: true,
-                    });
+                if !prefer_wayland {
+                    if let Some(wl) = try_open_wayland(attrs) {
+                        return Ok(PlatformWindow {
+                            backend: wl,
+                            width: attrs.width,
+                            height: attrs.height,
+                            focused: attrs.visible,
+                            cursor_visible: true,
+                            cursor_grabbed: false,
+                            last_cursor: None,
+                            fullscreen: false,
+                            ime_allowed: true,
+                            pending_events: Vec::new(),
+                            closed: false,
+                            redraw_pending: true,
+                        });
+                    }
                 }
                 return Err(WindowError::Platform(
                     "XOpenDisplay returned null and Wayland connect failed".to_string(),
@@ -2416,6 +2465,7 @@ impl PlatformWindow {
             Ok(PlatformWindow {
                 backend: LinuxBackend::X11 {
                     lib,
+                    xfixes_lib,
                     display,
                     window,
                     wm_delete_window,
@@ -2433,6 +2483,7 @@ impl PlatformWindow {
                     show_cursor,
                     create_font_cursor,
                     define_cursor,
+                    free_cursor,
                     destroy_window,
                     close_display,
                 },
@@ -2566,6 +2617,7 @@ impl PlatformWindow {
                 window,
                 create_font_cursor,
                 define_cursor,
+                free_cursor,
                 flush,
                 ..
             } => {
@@ -2583,6 +2635,9 @@ impl PlatformWindow {
                     let cursor = create(*display, shape);
                     if cursor != 0 {
                         define(*display, *window, cursor);
+                        if let Some(free) = *free_cursor {
+                            let _ = free(*display, cursor);
+                        }
                         flush(*display);
                     }
                 }
@@ -2996,6 +3051,7 @@ impl Drop for PlatformWindow {
             match &self.backend {
                 LinuxBackend::X11 {
                     lib,
+                    xfixes_lib,
                     display,
                     window,
                     destroy_window,
@@ -3010,6 +3066,9 @@ impl Drop for PlatformWindow {
                     if !display.is_null() {
                         destroy_window(*display, *window);
                         close_display(*display);
+                    }
+                    if !xfixes_lib.is_null() {
+                        let _ = dlclose(*xfixes_lib);
                     }
                     if !lib.is_null() {
                         let _ = dlclose(*lib);
@@ -3195,7 +3254,7 @@ mod tests {
     /// Types with a real input method. `tests/ime.sh` starts a desktop with one and sets
     /// `FERO_WINDOW_IME_TYPE` to the command which presses the keys.
     #[test]
-    fn input_method_types_chinese() {
+    async fn input_method_types_chinese() {
         let Ok(command) = std::env::var("FERO_WINDOW_IME_TYPE") else {
             return;
         };
@@ -3219,10 +3278,12 @@ mod tests {
         let _ = poll(&mut win, 2000, &|_| false);
         let press = || {
             let command = command.clone();
-            std::thread::spawn(move || {
-                let out =
-                    std::task::block_on(Command::new("sh").args(["-c", command.as_str()]).output())
-                        .unwrap();
+            std::task::spawn(async move {
+                let out = Command::new("sh")
+                    .args(["-c", command.as_str()])
+                    .output()
+                    .await
+                    .unwrap();
                 eprintln!("{}", String::from_utf8_lossy(&out.stderr));
                 assert!(out.status.success(), "the keys were pressed");
             })
@@ -3233,7 +3294,7 @@ mod tests {
             e.iter()
                 .any(|e| matches!(e, Event::Ime(ImeEvent::Commit(_))))
         });
-        keys.join().unwrap();
+        keys.await.unwrap();
         eprintln!("{events:?}");
         assert!(
             events.contains(&Event::Ime(ImeEvent::Commit("你好".to_string()))),
@@ -3250,7 +3311,7 @@ mod tests {
         let _ = poll(&mut win, 500, &|_| false);
         let keys = press();
         let events = poll(&mut win, 15000, &|e| typed(e).ends_with(' '));
-        keys.join().unwrap();
+        keys.await.unwrap();
         eprintln!("{events:?}");
         assert_eq!(typed(&events), "nihao ");
     }
