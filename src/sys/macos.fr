@@ -1152,6 +1152,8 @@ impl PlatformWindow {
             let cursor_cls = cls(b"NSCursor\0");
             if visible {
                 msg0_void(cursor_cls, sel(b"unhide\0"));
+                let icon = self.cursor_icon;
+                self.apply_cursor_icon(icon);
             } else {
                 msg0_void(cursor_cls, sel(b"hide\0"));
             }
@@ -1163,6 +1165,13 @@ impl PlatformWindow {
             return;
         }
         self.cursor_icon = icon;
+        if !self.cursor_visible {
+            return;
+        }
+        self.apply_cursor_icon(icon);
+    }
+
+    fn apply_cursor_icon(&self, icon: CursorIcon) {
         unsafe {
             let _pool = AutoreleasePool::new();
             let cursor_cls = cls(b"NSCursor\0");
@@ -1461,6 +1470,10 @@ impl Drop for PlatformWindow {
                 let _ = CGAssociateMouseAndMouseCursorPosition(1);
             }
             let _pool = AutoreleasePool::new();
+            if !self.cursor_visible {
+                let cursor_cls = cls(b"NSCursor\0");
+                msg0_void(cursor_cls, sel(b"unhide\0"));
+            }
             if !self.closed && !self.ns_window.is_null() {
                 msg1_void_id(self.ns_window, sel(b"setDelegate:\0"), ptr::null_mut());
                 msg0_void(self.ns_window, sel(b"close\0"));

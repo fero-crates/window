@@ -1917,6 +1917,7 @@ pub(crate) struct PlatformWindow {
     height: u32,
     focused: bool,
     cursor_visible: bool,
+    cursor_icon: CursorIcon,
     cursor_grabbed: bool,
     last_cursor: Option<(f64, f64)>,
     fullscreen: bool,
@@ -2230,6 +2231,7 @@ impl PlatformWindow {
                         height: attrs.height,
                         focused: attrs.visible,
                         cursor_visible: true,
+                        cursor_icon: CursorIcon::Default,
                         cursor_grabbed: false,
                         last_cursor: None,
                         fullscreen: false,
@@ -2250,6 +2252,7 @@ impl PlatformWindow {
                             height: attrs.height,
                             focused: attrs.visible,
                             cursor_visible: true,
+                            cursor_icon: CursorIcon::Default,
                             cursor_grabbed: false,
                             last_cursor: None,
                             fullscreen: false,
@@ -2409,6 +2412,7 @@ impl PlatformWindow {
                             height: attrs.height,
                             focused: attrs.visible,
                             cursor_visible: true,
+                            cursor_icon: CursorIcon::Default,
                             cursor_grabbed: false,
                             last_cursor: None,
                             fullscreen: false,
@@ -2491,6 +2495,7 @@ impl PlatformWindow {
                 height: attrs.height,
                 focused: attrs.visible,
                 cursor_visible: true,
+                cursor_icon: CursorIcon::Default,
                 cursor_grabbed: false,
                 last_cursor: None,
                 fullscreen: false,
@@ -2595,11 +2600,16 @@ impl PlatformWindow {
                     f(*display, *window);
                     flush(*display);
                 }
+                if visible {
+                    let icon = self.cursor_icon;
+                    self.set_cursor_icon(icon);
+                }
             }
         }
     }
 
     pub(crate) fn set_cursor_icon(&mut self, icon: CursorIcon) {
+        self.cursor_icon = icon;
         match &self.backend {
             LinuxBackend::Wayland {
                 display,
@@ -2621,6 +2631,9 @@ impl PlatformWindow {
                 flush,
                 ..
             } => {
+                if !self.cursor_visible {
+                    return;
+                }
                 if let (Some(create), Some(define)) = (*create_font_cursor, *define_cursor) {
                     // X cursor font shapes (X11/cursorfont.h)
                     let shape: u32 = match icon {
@@ -3171,6 +3184,7 @@ mod tests {
             height: attrs.height,
             focused: false,
             cursor_visible: true,
+            cursor_icon: CursorIcon::Default,
             cursor_grabbed: false,
             last_cursor: None,
             fullscreen: false,

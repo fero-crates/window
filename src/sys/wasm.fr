@@ -281,6 +281,8 @@ pub(crate) struct PlatformWindow {
     height: u32,
     scale_factor: f64,
     focused: bool,
+    cursor_visible: bool,
+    cursor_icon: CursorIcon,
     ime_allowed: bool,
     closed: bool,
     redraw_pending: bool,
@@ -675,6 +677,8 @@ impl PlatformWindow {
             height: logical_h,
             scale_factor: scale,
             focused: true,
+            cursor_visible: true,
+            cursor_icon: CursorIcon::Default,
             ime_allowed: false,
             closed: false,
             redraw_pending: true,
@@ -719,14 +723,19 @@ impl PlatformWindow {
     }
 
     pub(crate) fn set_cursor_visible(&mut self, visible: bool) {
+        self.cursor_visible = visible;
         let style = self.canvas.get("style");
         if style.type_of() == Type::Object {
-            style.set("cursor", if visible { "default" } else { "none" });
+            if visible {
+                style.set("cursor", Self::css_cursor(self.cursor_icon));
+            } else {
+                style.set("cursor", "none");
+            }
         }
     }
 
-    pub(crate) fn set_cursor_icon(&mut self, icon: CursorIcon) {
-        let css = match icon {
+    fn css_cursor(icon: CursorIcon) -> &'static str {
+        match icon {
             CursorIcon::Default => "default",
             CursorIcon::Pointer => "pointer",
             CursorIcon::Text => "text",
@@ -735,10 +744,17 @@ impl PlatformWindow {
             CursorIcon::ResizeNwSe => "nwse-resize",
             CursorIcon::Grab => "grab",
             CursorIcon::Grabbing => "grabbing",
-        };
+        }
+    }
+
+    pub(crate) fn set_cursor_icon(&mut self, icon: CursorIcon) {
+        self.cursor_icon = icon;
+        if !self.cursor_visible {
+            return;
+        }
         let style = self.canvas.get("style");
         if style.type_of() == Type::Object {
-            style.set("cursor", css);
+            style.set("cursor", Self::css_cursor(icon));
         }
     }
 

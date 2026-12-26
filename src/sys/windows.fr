@@ -73,6 +73,35 @@ struct MinMaxInfo {
 }
 
 static MIN_INNER_SIZES: Mutex<Option<HashMap<usize, (u32, u32)>>> = Mutex::new(None);
+static CURSOR_HIDDEN_HWNDS: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
+
+fn set_cursor_hidden_for_hwnd(hwnd: *mut u8, hidden: bool) {
+    if hwnd.is_null() {
+        return;
+    }
+    if let Ok(mut guard) = CURSOR_HIDDEN_HWNDS.lock() {
+        let map = guard.get_or_insert_with(HashMap::new);
+        let key = hwnd as usize;
+        if hidden {
+            map.insert(key, true);
+        } else {
+            map.remove(&key);
+        }
+    }
+}
+
+fn cursor_hidden_for_hwnd(hwnd: *mut u8) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    if let Ok(guard) = CURSOR_HIDDEN_HWNDS.lock() {
+        return guard
+            .as_ref()
+            .and_then(|map| map.get(&(hwnd as usize)).copied())
+            .unwrap_or(false);
+    }
+    false
+}
 
 fn set_min_inner_size_for_hwnd(hwnd: *mut u8, size: Option<(u32, u32)>) {
     if hwnd.is_null() {
@@ -151,7 +180,6 @@ extern "C" {
         param: *mut u8,
     ) -> *mut u8;
     fn ShowWindow(hwnd: *mut u8, cmd_show: i32) -> i32;
-    fn ShowCursor(show: i32) -> i32;
     fn LoadCursorW(hinstance: *mut u8, cursor_name: *const u16) -> *mut u8;
     fn SetCursor(hcursor: *mut u8) -> *mut u8;
     fn ClipCursor(rect: *const Rect) -> i32;
@@ -471,6 +499,14 @@ extern "C" fn wnd_proc(hwnd: *mut u8, msg: u32, wp: usize, lp: isize) -> isize {
         // not freeze the event loop, while still allowing DispatchMessageW to process Alt+Shift
         // IME layout switches and Alt+Tab normally.
         return 0;
+    }
+    if msg == 0x0020 && (lp & 0xFFFF) == 1 && cursor_hidden_for_hwnd(hwnd) {
+        // WM_SETCURSOR over HTCLIENT: hide the OS cursor strictly inside the client area while
+        // keeping native OS cursors intact on the titlebar and window resize borders.
+        unsafe {
+            let _ = SetCursor(ptr::null_mut());
+        }
+        return 1;
     }
     if msg == 0x0024 && lp != 0 {
         // WM_GETMINMAXINFO: enforce logical minimum inner client size (DPI- & frame-aware).
@@ -835,17 +871,44 @@ impl PlatformWindow {
     pub(crate) fn set_cursor_visible(&mut self, visible: bool) {
         if self.cursor_visible != visible {
             self.cursor_visible = visible;
+            set_cursor_hidden_for_hwnd(self.hwnd, !visible);
             unsafe {
-                let _ = ShowCursor(if visible { 1 } else { 0 });
+                let mut pt = Point { x: 0, y: 0 };
+                let mut cr = Rect {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                let in_client = GetCursorPos(&mut pt as *mut Point) != 0
+                    && ScreenToClient(self.hwnd, &mut pt as *mut Point) != 0
+                    && GetClientRect(self.hwnd, &mut cr as *mut Rect) != 0
+                    && pt.x >= cr.left
+                    && pt.x < cr.right
+                    && pt.y >= cr.top
+                    && pt.y < cr.bottom;
+                if in_client {
+                    if !visible {
+                        let _ = SetCursor(ptr::null_mut());
+                    } else {
+                        let hc = LoadCursorW(ptr::null_mut(), 32512 as *const u16);
+                        if !hc.is_null() {
+                            let _ = SetCursor(hc);
+                        }
+                    }
+                }
             }
         }
     }
 
     pub(crate) fn set_cursor_icon(&mut self, icon: CursorIcon) {
-        if self.cursor_icon == icon && icon == CursorIcon::Default {
+        self.cursor_icon = icon;
+        if !self.cursor_visible {
             return;
         }
-        self.cursor_icon = icon;
+        if icon == CursorIcon::Default {
+            return;
+        }
         // Only override the OS cursor while the pointer is inside the client area so Win32's
         // native non-client resize arrows (`HTLEFT`/`HTRIGHT`/`HTBOTTOMRIGHT`, etc.) remain
         // intact when hovering over window borders.
@@ -1110,6 +1173,7 @@ impl PlatformWindow {
         self.closed = true;
         if !self.hwnd.is_null() {
             set_min_inner_size_for_hwnd(self.hwnd, None);
+            set_cursor_hidden_for_hwnd(self.hwnd, false);
             unsafe {
                 let _ = DestroyWindow(self.hwnd);
             }
@@ -1421,6 +1485,7 @@ impl Drop for PlatformWindow {
         // `close`), so dropping the window after `Event::CloseRequested` takes it off screen.
         if !self.hwnd.is_null() {
             set_min_inner_size_for_hwnd(self.hwnd, None);
+            set_cursor_hidden_for_hwnd(self.hwnd, false);
             unsafe {
                 let _ = DestroyWindow(self.hwnd);
             }
