@@ -83,15 +83,17 @@ unsafe fn extract_ns_text(obj: ObjcId) -> String {
     if obj.is_null() {
         return String::new();
     }
-    let responds: extern "C" fn(ObjcId, ObjcSel, ObjcSel) -> u8 =
-        transmute(objc_msgSend as *const u8);
-    let str_sel = sel(b"string\0");
-    let ns_str = if responds(obj, sel(b"respondsToSelector:\0"), str_sel) != 0 {
-        msg0_id(obj, str_sel)
-    } else {
-        obj
-    };
-    from_ns_string(ns_str)
+    unsafe {
+        let responds: extern "C" fn(ObjcId, ObjcSel, ObjcSel) -> u8 =
+            transmute(objc_msgSend as *const u8);
+        let str_sel = sel(b"string\0");
+        let ns_str = if responds(obj, sel(b"respondsToSelector:\0"), str_sel) != 0 {
+            msg0_id(obj, str_sel)
+        } else {
+            obj
+        };
+        from_ns_string(ns_str)
+    }
 }
 
 extern "C" fn view_accepts_first_responder(_self: ObjcId, _cmd: ObjcSel) -> u8 {
@@ -270,104 +272,106 @@ extern "C" fn view_char_index_for_point(_self: ObjcId, _cmd: ObjcSel, _pt: CGPoi
 }
 
 unsafe fn get_or_register_content_view_class() -> ObjcClass {
-    let existing = cls(b"FeroContentView\0");
-    if !existing.is_null() {
-        return existing;
-    }
-    let ns_view = cls(b"NSView\0");
-    let vcls = objc_allocateClassPair(ns_view, b"FeroContentView\0".as_ptr(), 0);
-    if !vcls.is_null() {
-        let proto = objc_getProtocol(b"NSTextInputClient\0".as_ptr());
-        if !proto.is_null() {
-            let _ = class_addProtocol(vcls, proto);
+    unsafe {
+        let existing = cls(b"FeroContentView\0");
+        if !existing.is_null() {
+            return existing;
         }
-        let _ = class_addMethod(
-            vcls,
-            sel(b"acceptsFirstResponder\0"),
-            view_accepts_first_responder as *const u8,
-            b"B@:\0".as_ptr(),
-        );
-        let _ = class_addMethod(
-            vcls,
-            sel(b"canBecomeKeyView\0"),
-            view_accepts_first_responder as *const u8,
-            b"B@:\0".as_ptr(),
-        );
-        let _ = class_addMethod(
-            vcls,
-            sel(b"keyDown:\0"),
-            view_key_down as *const u8,
-            b"v@:@\0".as_ptr(),
-        );
-        let _ = class_addMethod(
-            vcls,
-            sel(b"doCommandBySelector:\0"),
-            view_do_command_by_selector as *const u8,
-            b"v@::\0".as_ptr(),
-        );
-        let _ = class_addMethod(
-            vcls,
-            sel(b"insertText:replacementRange:\0"),
-            view_insert_text as *const u8,
-            b"v@:@{_NSRange=QQ}\0".as_ptr(),
-        );
-        let _ = class_addMethod(
-            vcls,
-            sel(b"setMarkedText:selectedRange:replacementRange:\0"),
-            view_set_marked_text as *const u8,
-            b"v@:@{_NSRange=QQ}{_NSRange=QQ}\0".as_ptr(),
-        );
-        let _ = class_addMethod(
-            vcls,
-            sel(b"unmarkText\0"),
-            view_unmark_text as *const u8,
-            b"v@:\0".as_ptr(),
-        );
-        let _ = class_addMethod(
-            vcls,
-            sel(b"hasMarkedText\0"),
-            view_has_marked_text as *const u8,
-            b"B@:\0".as_ptr(),
-        );
-        let _ = class_addMethod(
-            vcls,
-            sel(b"markedRange\0"),
-            view_marked_range as *const u8,
-            b"{_NSRange=QQ}@:\0".as_ptr(),
-        );
-        let _ = class_addMethod(
-            vcls,
-            sel(b"selectedRange\0"),
-            view_selected_range as *const u8,
-            b"{_NSRange=QQ}@:\0".as_ptr(),
-        );
-        let _ = class_addMethod(
-            vcls,
-            sel(b"validAttributesForMarkedText\0"),
-            view_valid_attributes_for_marked_text as *const u8,
-            b"@@:\0".as_ptr(),
-        );
-        let _ = class_addMethod(
-            vcls,
-            sel(b"attributedSubstringForProposedRange:actualRange:\0"),
-            view_attributed_substring as *const u8,
-            b"@@:{_NSRange=QQ}^{_NSRange=QQ}\0".as_ptr(),
-        );
-        let _ = class_addMethod(
-            vcls,
-            sel(b"firstRectForCharacterRange:actualRange:\0"),
-            view_first_rect_for_char_range as *const u8,
-            b"{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}^{_NSRange=QQ}\0".as_ptr(),
-        );
-        let _ = class_addMethod(
-            vcls,
-            sel(b"characterIndexForPoint:\0"),
-            view_char_index_for_point as *const u8,
-            b"Q@:{CGPoint=dd}\0".as_ptr(),
-        );
-        objc_registerClassPair(vcls);
+        let ns_view = cls(b"NSView\0");
+        let vcls = objc_allocateClassPair(ns_view, b"FeroContentView\0".as_ptr(), 0);
+        if !vcls.is_null() {
+            let proto = objc_getProtocol(b"NSTextInputClient\0".as_ptr());
+            if !proto.is_null() {
+                let _ = class_addProtocol(vcls, proto);
+            }
+            let _ = class_addMethod(
+                vcls,
+                sel(b"acceptsFirstResponder\0"),
+                view_accepts_first_responder as *const u8,
+                b"B@:\0".as_ptr(),
+            );
+            let _ = class_addMethod(
+                vcls,
+                sel(b"canBecomeKeyView\0"),
+                view_accepts_first_responder as *const u8,
+                b"B@:\0".as_ptr(),
+            );
+            let _ = class_addMethod(
+                vcls,
+                sel(b"keyDown:\0"),
+                view_key_down as *const u8,
+                b"v@:@\0".as_ptr(),
+            );
+            let _ = class_addMethod(
+                vcls,
+                sel(b"doCommandBySelector:\0"),
+                view_do_command_by_selector as *const u8,
+                b"v@::\0".as_ptr(),
+            );
+            let _ = class_addMethod(
+                vcls,
+                sel(b"insertText:replacementRange:\0"),
+                view_insert_text as *const u8,
+                b"v@:@{_NSRange=QQ}\0".as_ptr(),
+            );
+            let _ = class_addMethod(
+                vcls,
+                sel(b"setMarkedText:selectedRange:replacementRange:\0"),
+                view_set_marked_text as *const u8,
+                b"v@:@{_NSRange=QQ}{_NSRange=QQ}\0".as_ptr(),
+            );
+            let _ = class_addMethod(
+                vcls,
+                sel(b"unmarkText\0"),
+                view_unmark_text as *const u8,
+                b"v@:\0".as_ptr(),
+            );
+            let _ = class_addMethod(
+                vcls,
+                sel(b"hasMarkedText\0"),
+                view_has_marked_text as *const u8,
+                b"B@:\0".as_ptr(),
+            );
+            let _ = class_addMethod(
+                vcls,
+                sel(b"markedRange\0"),
+                view_marked_range as *const u8,
+                b"{_NSRange=QQ}@:\0".as_ptr(),
+            );
+            let _ = class_addMethod(
+                vcls,
+                sel(b"selectedRange\0"),
+                view_selected_range as *const u8,
+                b"{_NSRange=QQ}@:\0".as_ptr(),
+            );
+            let _ = class_addMethod(
+                vcls,
+                sel(b"validAttributesForMarkedText\0"),
+                view_valid_attributes_for_marked_text as *const u8,
+                b"@@:\0".as_ptr(),
+            );
+            let _ = class_addMethod(
+                vcls,
+                sel(b"attributedSubstringForProposedRange:actualRange:\0"),
+                view_attributed_substring as *const u8,
+                b"@@:{_NSRange=QQ}^{_NSRange=QQ}\0".as_ptr(),
+            );
+            let _ = class_addMethod(
+                vcls,
+                sel(b"firstRectForCharacterRange:actualRange:\0"),
+                view_first_rect_for_char_range as *const u8,
+                b"{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}^{_NSRange=QQ}\0".as_ptr(),
+            );
+            let _ = class_addMethod(
+                vcls,
+                sel(b"characterIndexForPoint:\0"),
+                view_char_index_for_point as *const u8,
+                b"Q@:{CGPoint=dd}\0".as_ptr(),
+            );
+            objc_registerClassPair(vcls);
+        }
+        vcls
     }
-    vcls
 }
 
 extern "C" fn delegate_window_should_close(_self: ObjcId, _cmd: ObjcSel, _sender: ObjcId) -> u8 {
@@ -412,28 +416,30 @@ extern "C" fn delegate_window_did_resize(_self: ObjcId, _cmd: ObjcSel, notificat
 
 unsafe fn extract_dragged_paths(sender: ObjcId) -> Vec<String> {
     let mut paths = Vec::new();
-    let pb = msg0_id(sender, sel(b"draggingPasteboard\0"));
-    if pb.is_null() {
-        return paths;
-    }
-    let prop_fn: extern "C" fn(ObjcId, ObjcSel, ObjcId) -> ObjcId =
-        transmute(objc_msgSend as *const u8);
-    let arr = prop_fn(
-        pb,
-        sel(b"propertyListForType:\0"),
-        ns_string("NSFilenamesPboardType"),
-    );
-    if arr.is_null() {
-        return paths;
-    }
-    let count = msg0_usize(arr, sel(b"count\0"));
-    let obj_at: extern "C" fn(ObjcId, ObjcSel, usize) -> ObjcId =
-        transmute(objc_msgSend as *const u8);
-    for i in 0..count {
-        let item = obj_at(arr, sel(b"objectAtIndex:\0"), i);
-        let p = from_ns_string(item);
-        if !p.is_empty() {
-            paths.push(p);
+    unsafe {
+        let pb = msg0_id(sender, sel(b"draggingPasteboard\0"));
+        if pb.is_null() {
+            return paths;
+        }
+        let prop_fn: extern "C" fn(ObjcId, ObjcSel, ObjcId) -> ObjcId =
+            transmute(objc_msgSend as *const u8);
+        let arr = prop_fn(
+            pb,
+            sel(b"propertyListForType:\0"),
+            ns_string("NSFilenamesPboardType"),
+        );
+        if arr.is_null() {
+            return paths;
+        }
+        let count = msg0_usize(arr, sel(b"count\0"));
+        let obj_at: extern "C" fn(ObjcId, ObjcSel, usize) -> ObjcId =
+            transmute(objc_msgSend as *const u8);
+        for i in 0..count {
+            let item = obj_at(arr, sel(b"objectAtIndex:\0"), i);
+            let p = from_ns_string(item);
+            if !p.is_empty() {
+                paths.push(p);
+            }
         }
     }
     paths
@@ -472,46 +478,48 @@ extern "C" fn delegate_perform_drag(_self: ObjcId, _cmd: ObjcSel, sender: ObjcId
 }
 
 unsafe fn get_or_register_delegate_class() -> ObjcClass {
-    let existing = cls(b"FeroWindowDelegate\0");
-    if !existing.is_null() {
-        return existing;
+    unsafe {
+        let existing = cls(b"FeroWindowDelegate\0");
+        if !existing.is_null() {
+            return existing;
+        }
+        let ns_object = cls(b"NSObject\0");
+        let del_cls = objc_allocateClassPair(ns_object, b"FeroWindowDelegate\0".as_ptr(), 0);
+        if !del_cls.is_null() {
+            let _ = class_addMethod(
+                del_cls,
+                sel(b"windowShouldClose:\0"),
+                delegate_window_should_close as *const u8,
+                b"B@:@\0".as_ptr(),
+            );
+            let _ = class_addMethod(
+                del_cls,
+                sel(b"windowDidResize:\0"),
+                delegate_window_did_resize as *const u8,
+                b"v@:@\0".as_ptr(),
+            );
+            let _ = class_addMethod(
+                del_cls,
+                sel(b"draggingEntered:\0"),
+                delegate_dragging_entered as *const u8,
+                b"Q@:@\0".as_ptr(),
+            );
+            let _ = class_addMethod(
+                del_cls,
+                sel(b"draggingExited:\0"),
+                delegate_dragging_exited as *const u8,
+                b"v@:@\0".as_ptr(),
+            );
+            let _ = class_addMethod(
+                del_cls,
+                sel(b"performDragOperation:\0"),
+                delegate_perform_drag as *const u8,
+                b"B@:@\0".as_ptr(),
+            );
+            objc_registerClassPair(del_cls);
+        }
+        del_cls
     }
-    let ns_object = cls(b"NSObject\0");
-    let del_cls = objc_allocateClassPair(ns_object, b"FeroWindowDelegate\0".as_ptr(), 0);
-    if !del_cls.is_null() {
-        let _ = class_addMethod(
-            del_cls,
-            sel(b"windowShouldClose:\0"),
-            delegate_window_should_close as *const u8,
-            b"B@:@\0".as_ptr(),
-        );
-        let _ = class_addMethod(
-            del_cls,
-            sel(b"windowDidResize:\0"),
-            delegate_window_did_resize as *const u8,
-            b"v@:@\0".as_ptr(),
-        );
-        let _ = class_addMethod(
-            del_cls,
-            sel(b"draggingEntered:\0"),
-            delegate_dragging_entered as *const u8,
-            b"Q@:@\0".as_ptr(),
-        );
-        let _ = class_addMethod(
-            del_cls,
-            sel(b"draggingExited:\0"),
-            delegate_dragging_exited as *const u8,
-            b"v@:@\0".as_ptr(),
-        );
-        let _ = class_addMethod(
-            del_cls,
-            sel(b"performDragOperation:\0"),
-            delegate_perform_drag as *const u8,
-            b"B@:@\0".as_ptr(),
-        );
-        objc_registerClassPair(del_cls);
-    }
-    del_cls
 }
 
 pub(crate) fn clipboard_get_text() -> WindowResult<String> {
@@ -693,107 +701,135 @@ struct CGRect {
 
 #[inline]
 unsafe fn cls(name: &[u8]) -> ObjcClass {
-    objc_getClass(name.as_ptr())
+    unsafe { objc_getClass(name.as_ptr()) }
 }
 
 #[inline]
 unsafe fn sel(name: &[u8]) -> ObjcSel {
-    sel_registerName(name.as_ptr())
+    unsafe { sel_registerName(name.as_ptr()) }
 }
 
 #[inline]
 unsafe fn msg0_id(obj: ObjcId, s: ObjcSel) -> ObjcId {
-    let f: extern "C" fn(ObjcId, ObjcSel) -> ObjcId = transmute(objc_msgSend as *const u8);
-    f(obj, s)
+    unsafe {
+        let f: extern "C" fn(ObjcId, ObjcSel) -> ObjcId = transmute(objc_msgSend as *const u8);
+        f(obj, s)
+    }
 }
 
 #[inline]
 unsafe fn msg0_void(obj: ObjcId, s: ObjcSel) {
-    let f: extern "C" fn(ObjcId, ObjcSel) = transmute(objc_msgSend as *const u8);
-    f(obj, s);
+    unsafe {
+        let f: extern "C" fn(ObjcId, ObjcSel) = transmute(objc_msgSend as *const u8);
+        f(obj, s);
+    }
 }
 
 #[inline]
 unsafe fn msg0_bool(obj: ObjcId, s: ObjcSel) -> bool {
-    let f: extern "C" fn(ObjcId, ObjcSel) -> u8 = transmute(objc_msgSend as *const u8);
-    f(obj, s) != 0
+    unsafe {
+        let f: extern "C" fn(ObjcId, ObjcSel) -> u8 = transmute(objc_msgSend as *const u8);
+        f(obj, s) != 0
+    }
 }
 
 #[inline]
 unsafe fn msg0_usize(obj: ObjcId, s: ObjcSel) -> usize {
-    let f: extern "C" fn(ObjcId, ObjcSel) -> usize = transmute(objc_msgSend as *const u8);
-    f(obj, s)
+    unsafe {
+        let f: extern "C" fn(ObjcId, ObjcSel) -> usize = transmute(objc_msgSend as *const u8);
+        f(obj, s)
+    }
 }
 
 #[inline]
 unsafe fn msg0_u16(obj: ObjcId, s: ObjcSel) -> u16 {
-    let f: extern "C" fn(ObjcId, ObjcSel) -> u16 = transmute(objc_msgSend as *const u8);
-    f(obj, s)
+    unsafe {
+        let f: extern "C" fn(ObjcId, ObjcSel) -> u16 = transmute(objc_msgSend as *const u8);
+        f(obj, s)
+    }
 }
 
 #[inline]
 unsafe fn msg0_f64(obj: ObjcId, s: ObjcSel) -> f64 {
-    let f: extern "C" fn(ObjcId, ObjcSel) -> f64 = transmute(objc_msgSend as *const u8);
-    f(obj, s)
+    unsafe {
+        let f: extern "C" fn(ObjcId, ObjcSel) -> f64 = transmute(objc_msgSend as *const u8);
+        f(obj, s)
+    }
 }
 
 #[inline]
 unsafe fn msg0_cgpoint(obj: ObjcId, s: ObjcSel) -> CGPoint {
-    let f: extern "C" fn(ObjcId, ObjcSel) -> CGPoint = transmute(objc_msgSend as *const u8);
-    f(obj, s)
+    unsafe {
+        let f: extern "C" fn(ObjcId, ObjcSel) -> CGPoint = transmute(objc_msgSend as *const u8);
+        f(obj, s)
+    }
 }
 
 #[inline]
 unsafe fn msg0_cgrect(obj: ObjcId, s: ObjcSel) -> CGRect {
-    let f: extern "C" fn(ObjcId, ObjcSel) -> CGRect = transmute(objc_msgSend as *const u8);
-    f(obj, s)
+    unsafe {
+        let f: extern "C" fn(ObjcId, ObjcSel) -> CGRect = transmute(objc_msgSend as *const u8);
+        f(obj, s)
+    }
 }
 
 #[inline]
 unsafe fn msg1_void_id(obj: ObjcId, s: ObjcSel, a: ObjcId) {
-    let f: extern "C" fn(ObjcId, ObjcSel, ObjcId) = transmute(objc_msgSend as *const u8);
-    f(obj, s, a);
+    unsafe {
+        let f: extern "C" fn(ObjcId, ObjcSel, ObjcId) = transmute(objc_msgSend as *const u8);
+        f(obj, s, a);
+    }
 }
 
 #[inline]
 unsafe fn msg1_void_bool(obj: ObjcId, s: ObjcSel, a: bool) {
-    let f: extern "C" fn(ObjcId, ObjcSel, u8) = transmute(objc_msgSend as *const u8);
-    f(obj, s, if a { 1 } else { 0 });
+    unsafe {
+        let f: extern "C" fn(ObjcId, ObjcSel, u8) = transmute(objc_msgSend as *const u8);
+        f(obj, s, if a { 1 } else { 0 });
+    }
 }
 
 #[inline]
 unsafe fn msg1_void_f64(obj: ObjcId, s: ObjcSel, a: f64) {
-    let f: extern "C" fn(ObjcId, ObjcSel, f64) = transmute(objc_msgSend as *const u8);
-    f(obj, s, a);
+    unsafe {
+        let f: extern "C" fn(ObjcId, ObjcSel, f64) = transmute(objc_msgSend as *const u8);
+        f(obj, s, a);
+    }
 }
 
 #[inline]
 unsafe fn msg1_bool_isize(obj: ObjcId, s: ObjcSel, a: isize) -> bool {
-    let f: extern "C" fn(ObjcId, ObjcSel, isize) -> u8 = transmute(objc_msgSend as *const u8);
-    f(obj, s, a) != 0
+    unsafe {
+        let f: extern "C" fn(ObjcId, ObjcSel, isize) -> u8 = transmute(objc_msgSend as *const u8);
+        f(obj, s, a) != 0
+    }
 }
 
 unsafe fn ns_string(s: &str) -> ObjcId {
     let cstr = CString::new(s).unwrap_or_else(|_| CString::new("").unwrap());
-    let f: extern "C" fn(ObjcId, ObjcSel, *const u8) -> ObjcId =
-        transmute(objc_msgSend as *const u8);
-    f(
-        cls(b"NSString\0"),
-        sel(b"stringWithUTF8String:\0"),
-        cstr.as_ptr(),
-    )
+    unsafe {
+        let f: extern "C" fn(ObjcId, ObjcSel, *const u8) -> ObjcId =
+            transmute(objc_msgSend as *const u8);
+        f(
+            cls(b"NSString\0"),
+            sel(b"stringWithUTF8String:\0"),
+            cstr.as_ptr(),
+        )
+    }
 }
 
 unsafe fn from_ns_string(ns: ObjcId) -> String {
     if ns.is_null() {
         return String::new();
     }
-    let f: extern "C" fn(ObjcId, ObjcSel) -> *const u8 = transmute(objc_msgSend as *const u8);
-    let cptr = f(ns, sel(b"UTF8String\0"));
-    if cptr.is_null() {
-        return String::new();
+    unsafe {
+        let f: extern "C" fn(ObjcId, ObjcSel) -> *const u8 = transmute(objc_msgSend as *const u8);
+        let cptr = f(ns, sel(b"UTF8String\0"));
+        if cptr.is_null() {
+            return String::new();
+        }
+        CStr::from_ptr(cptr).to_string_lossy().into_owned()
     }
-    CStr::from_ptr(cptr).to_string_lossy().into_owned()
 }
 
 struct AutoreleasePool {
@@ -803,7 +839,7 @@ struct AutoreleasePool {
 impl AutoreleasePool {
     unsafe fn new() -> AutoreleasePool {
         AutoreleasePool {
-            pool: msg0_id(cls(b"NSAutoreleasePool\0"), sel(b"new\0")),
+            pool: unsafe { msg0_id(cls(b"NSAutoreleasePool\0"), sel(b"new\0")) },
         }
     }
 }
@@ -1355,111 +1391,115 @@ impl PlatformWindow {
     }
 
     unsafe fn translate_event(&self, ev: ObjcId, out: &mut Vec<Event>) {
-        let ty = msg0_usize(ev, sel(b"type\0"));
-        match ty {
-            1 => out.push(Event::MouseInput {
-                button: MouseButton::Left,
-                state: ElementState::Pressed,
-            }),
-            2 => out.push(Event::MouseInput {
-                button: MouseButton::Left,
-                state: ElementState::Released,
-            }),
-            3 => out.push(Event::MouseInput {
-                button: MouseButton::Right,
-                state: ElementState::Pressed,
-            }),
-            4 => out.push(Event::MouseInput {
-                button: MouseButton::Right,
-                state: ElementState::Released,
-            }),
-            25 => out.push(Event::MouseInput {
-                button: other_button(msg0_usize(ev, sel(b"buttonNumber\0"))),
-                state: ElementState::Pressed,
-            }),
-            26 => out.push(Event::MouseInput {
-                button: other_button(msg0_usize(ev, sel(b"buttonNumber\0"))),
-                state: ElementState::Released,
-            }),
-            5 | 6 | 7 | 27 => {
-                let pt = msg0_cgpoint(ev, sel(b"locationInWindow\0"));
-                let y = (self.logical_height as f64) - pt.y;
-                out.push(Event::CursorMoved { x: pt.x, y });
-                let dx = msg0_f64(ev, sel(b"deltaX\0"));
-                let dy = msg0_f64(ev, sel(b"deltaY\0"));
-                if dx != 0.0 || dy != 0.0 {
-                    out.push(Event::MouseMotion { dx, dy });
+        unsafe {
+            let ty = msg0_usize(ev, sel(b"type\0"));
+            match ty {
+                1 => out.push(Event::MouseInput {
+                    button: MouseButton::Left,
+                    state: ElementState::Pressed,
+                }),
+                2 => out.push(Event::MouseInput {
+                    button: MouseButton::Left,
+                    state: ElementState::Released,
+                }),
+                3 => out.push(Event::MouseInput {
+                    button: MouseButton::Right,
+                    state: ElementState::Pressed,
+                }),
+                4 => out.push(Event::MouseInput {
+                    button: MouseButton::Right,
+                    state: ElementState::Released,
+                }),
+                25 => out.push(Event::MouseInput {
+                    button: other_button(msg0_usize(ev, sel(b"buttonNumber\0"))),
+                    state: ElementState::Pressed,
+                }),
+                26 => out.push(Event::MouseInput {
+                    button: other_button(msg0_usize(ev, sel(b"buttonNumber\0"))),
+                    state: ElementState::Released,
+                }),
+                5 | 6 | 7 | 27 => {
+                    let pt = msg0_cgpoint(ev, sel(b"locationInWindow\0"));
+                    let y = (self.logical_height as f64) - pt.y;
+                    out.push(Event::CursorMoved { x: pt.x, y });
+                    let dx = msg0_f64(ev, sel(b"deltaX\0"));
+                    let dy = msg0_f64(ev, sel(b"deltaY\0"));
+                    if dx != 0.0 || dy != 0.0 {
+                        out.push(Event::MouseMotion { dx, dy });
+                    }
                 }
+                22 => {
+                    let dx = msg0_f64(ev, sel(b"scrollingDeltaX\0"));
+                    let dy = msg0_f64(ev, sel(b"scrollingDeltaY\0"));
+                    out.push(Event::MouseWheel {
+                        delta_x: dx,
+                        delta_y: dy,
+                    });
+                }
+                10 | 11 | 12 => translate_key(ev, ty, self.ime_allowed, out),
+                _ => {}
             }
-            22 => {
-                let dx = msg0_f64(ev, sel(b"scrollingDeltaX\0"));
-                let dy = msg0_f64(ev, sel(b"scrollingDeltaY\0"));
-                out.push(Event::MouseWheel {
-                    delta_x: dx,
-                    delta_y: dy,
-                });
-            }
-            10 | 11 | 12 => translate_key(ev, ty, self.ime_allowed, out),
-            _ => {}
         }
     }
 }
 
 /// Translates a keyDown (10), keyUp (11) or flagsChanged (12) event.
 unsafe fn translate_key(ev: ObjcId, ty: usize, ime_allowed: bool, out: &mut Vec<Event>) {
-    match ty {
-        10 | 11 => {
-            let code = msg0_u16(ev, sel(b"keyCode\0"));
-            let flags = msg0_usize(ev, sel(b"modifierFlags\0"));
-            let state = if ty == 10 {
-                ElementState::Pressed
-            } else {
-                ElementState::Released
-            };
-            out.push(Event::KeyboardInput {
-                key: map_macos_keycode(code),
-                state,
-                modifiers: map_macos_modifiers(flags),
-            });
-            // Command and Control shortcuts are not text.
-            let shortcut = flags & ((1 << 18) | (1 << 20)) != 0;
-            if ty == 10 && !ime_allowed && !shortcut {
-                let chars_ns = msg0_id(ev, sel(b"characters\0"));
-                let text = from_ns_string(chars_ns);
-                for ch in text.chars() {
-                    let cp = ch as u32;
-                    if cp >= 0x20 && cp != 0x7f && !(cp >= 0xF700 && cp <= 0xF8FF) {
-                        out.push(Event::CharInput(ch));
-                    }
-                }
-            }
-        }
-        12 => {
-            // NSEventTypeFlagsChanged: a modifier key; the low bits tell left from right
-            let code = msg0_u16(ev, sel(b"keyCode\0"));
-            let flags = msg0_usize(ev, sel(b"modifierFlags\0"));
-            let bit = match code {
-                59 => 0x1,
-                56 => 0x2,
-                60 => 0x4,
-                55 => 0x8,
-                54 => 0x10,
-                58 => 0x20,
-                61 => 0x40,
-                62 => 0x2000,
-                _ => return,
-            };
-            out.push(Event::KeyboardInput {
-                key: map_macos_keycode(code),
-                state: if flags & bit != 0 {
+    unsafe {
+        match ty {
+            10 | 11 => {
+                let code = msg0_u16(ev, sel(b"keyCode\0"));
+                let flags = msg0_usize(ev, sel(b"modifierFlags\0"));
+                let state = if ty == 10 {
                     ElementState::Pressed
                 } else {
                     ElementState::Released
-                },
-                modifiers: map_macos_modifiers(flags),
-            });
+                };
+                out.push(Event::KeyboardInput {
+                    key: map_macos_keycode(code),
+                    state,
+                    modifiers: map_macos_modifiers(flags),
+                });
+                // Command and Control shortcuts are not text.
+                let shortcut = flags & ((1 << 18) | (1 << 20)) != 0;
+                if ty == 10 && !ime_allowed && !shortcut {
+                    let chars_ns = msg0_id(ev, sel(b"characters\0"));
+                    let text = from_ns_string(chars_ns);
+                    for ch in text.chars() {
+                        let cp = ch as u32;
+                        if cp >= 0x20 && cp != 0x7f && !(cp >= 0xF700 && cp <= 0xF8FF) {
+                            out.push(Event::CharInput(ch));
+                        }
+                    }
+                }
+            }
+            12 => {
+                // NSEventTypeFlagsChanged: a modifier key; the low bits tell left from right
+                let code = msg0_u16(ev, sel(b"keyCode\0"));
+                let flags = msg0_usize(ev, sel(b"modifierFlags\0"));
+                let bit = match code {
+                    59 => 0x1,
+                    56 => 0x2,
+                    60 => 0x4,
+                    55 => 0x8,
+                    54 => 0x10,
+                    58 => 0x20,
+                    61 => 0x40,
+                    62 => 0x2000,
+                    _ => return,
+                };
+                out.push(Event::KeyboardInput {
+                    key: map_macos_keycode(code),
+                    state: if flags & bit != 0 {
+                        ElementState::Pressed
+                    } else {
+                        ElementState::Released
+                    },
+                    modifiers: map_macos_modifiers(flags),
+                });
+            }
+            _ => {}
         }
-        _ => {}
     }
 }
 

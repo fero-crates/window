@@ -392,11 +392,13 @@ const WM_FERO_IME_END: u32 = 0x0400 + 5;
 const USER_DEFAULT_SCREEN_DPI: u32 = 96;
 
 unsafe fn user32_proc(name: &[u8]) -> *mut u8 {
-    let user32 = LoadLibraryA(b"user32.dll\0".as_ptr());
-    if user32.is_null() {
-        return ptr::null_mut();
+    unsafe {
+        let user32 = LoadLibraryA(b"user32.dll\0".as_ptr());
+        if user32.is_null() {
+            return ptr::null_mut();
+        }
+        GetProcAddress(user32, name.as_ptr())
     }
-    GetProcAddress(user32, name.as_ptr())
 }
 
 /// Opts the process into per-monitor (v2) DPI awareness so windows are laid out in physical
@@ -404,59 +406,67 @@ unsafe fn user32_proc(name: &[u8]) -> *mut u8 {
 /// desktops). The APIs are resolved at runtime: per-monitor v2 needs Windows 10 1703+, and the
 /// system-DPI fallback exists on every supported Windows version.
 unsafe fn enable_dpi_awareness() {
-    let p = user32_proc(b"SetProcessDpiAwarenessContext\0");
-    if !p.is_null() {
-        let f: extern "C" fn(isize) -> i32 = transmute(p);
-        // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
-        if f(-4) != 0 {
-            return;
+    unsafe {
+        let p = user32_proc(b"SetProcessDpiAwarenessContext\0");
+        if !p.is_null() {
+            let f: extern "C" fn(isize) -> i32 = transmute(p);
+            // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+            if f(-4) != 0 {
+                return;
+            }
         }
-    }
-    let p = user32_proc(b"SetProcessDPIAware\0");
-    if !p.is_null() {
-        let f: extern "C" fn() -> i32 = transmute(p);
-        let _ = f();
+        let p = user32_proc(b"SetProcessDPIAware\0");
+        if !p.is_null() {
+            let f: extern "C" fn() -> i32 = transmute(p);
+            let _ = f();
+        }
     }
 }
 
 /// DPI of the monitor hosting `hwnd` (96 when the API is unavailable).
 unsafe fn dpi_for_hwnd(hwnd: *mut u8) -> u32 {
-    let p = user32_proc(b"GetDpiForWindow\0");
-    if p.is_null() || hwnd.is_null() {
-        return USER_DEFAULT_SCREEN_DPI;
-    }
-    let f: extern "C" fn(*mut u8) -> u32 = transmute(p);
-    let dpi = f(hwnd);
-    if dpi == 0 {
-        USER_DEFAULT_SCREEN_DPI
-    } else {
-        dpi
+    unsafe {
+        let p = user32_proc(b"GetDpiForWindow\0");
+        if p.is_null() || hwnd.is_null() {
+            return USER_DEFAULT_SCREEN_DPI;
+        }
+        let f: extern "C" fn(*mut u8) -> u32 = transmute(p);
+        let dpi = f(hwnd);
+        if dpi == 0 {
+            USER_DEFAULT_SCREEN_DPI
+        } else {
+            dpi
+        }
     }
 }
 
 /// DPI used for a window that has not been created yet.
 unsafe fn system_dpi() -> u32 {
-    let p = user32_proc(b"GetDpiForSystem\0");
-    if p.is_null() {
-        return USER_DEFAULT_SCREEN_DPI;
-    }
-    let f: extern "C" fn() -> u32 = transmute(p);
-    let dpi = f();
-    if dpi == 0 {
-        USER_DEFAULT_SCREEN_DPI
-    } else {
-        dpi
+    unsafe {
+        let p = user32_proc(b"GetDpiForSystem\0");
+        if p.is_null() {
+            return USER_DEFAULT_SCREEN_DPI;
+        }
+        let f: extern "C" fn() -> u32 = transmute(p);
+        let dpi = f();
+        if dpi == 0 {
+            USER_DEFAULT_SCREEN_DPI
+        } else {
+            dpi
+        }
     }
 }
 
 /// Grows a client rectangle to the outer window rectangle for `style` at `dpi`.
 unsafe fn adjust_window_rect(rect: &mut Rect, style: u32, dpi: u32) {
-    let p = user32_proc(b"AdjustWindowRectExForDpi\0");
-    if !p.is_null() {
-        let f: extern "C" fn(*mut Rect, u32, i32, u32, u32) -> i32 = transmute(p);
-        let _ = f(rect as *mut Rect, style, 0, 0, dpi);
-    } else {
-        let _ = AdjustWindowRectEx(rect as *mut Rect, style, 0, 0);
+    unsafe {
+        let p = user32_proc(b"AdjustWindowRectExForDpi\0");
+        if !p.is_null() {
+            let f: extern "C" fn(*mut Rect, u32, i32, u32, u32) -> i32 = transmute(p);
+            let _ = f(rect as *mut Rect, style, 0, 0, dpi);
+        } else {
+            let _ = AdjustWindowRectEx(rect as *mut Rect, style, 0, 0);
+        }
     }
 }
 

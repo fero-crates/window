@@ -798,7 +798,7 @@ unsafe fn wl_string(s: *const u8) -> Option<String> {
     if s.is_null() {
         None
     } else {
-        Some(CStr::from_ptr(s).to_string_lossy().into_owned())
+        unsafe { Some(CStr::from_ptr(s).to_string_lossy().into_owned()) }
     }
 }
 
@@ -1045,46 +1045,48 @@ fn cursor_icon_name(icon: CursorIcon) -> &'static [u8] {
 
 /// Shows the themed cursor (or hides it) for the pointer currently over the window.
 unsafe fn wl_apply_cursor(st: &mut WaylandState) {
-    if st.pointer.is_null() || !st.pointer_inside {
-        return;
+    unsafe {
+        if st.pointer.is_null() || !st.pointer_inside {
+            return;
+        }
+        if !st.cursor_visible {
+            // wl_pointer::set_cursor(serial, NULL, 0, 0) hides the cursor
+            let mut args: [u64; 4] = [st.pointer_serial as u64, 0, 0, 0];
+            (st.marshal_array)(st.pointer, 0, args.as_mut_ptr());
+            return;
+        }
+        let (Some(get_cursor), Some(get_buffer)) = (st.cursor_get, st.cursor_get_buffer) else {
+            return;
+        };
+        if st.cursor_theme.is_null() || st.cursor_surface.is_null() {
+            return;
+        }
+        let mut cursor = get_cursor(st.cursor_theme, st.cursor_name.as_ptr());
+        if cursor.is_null() {
+            cursor = get_cursor(st.cursor_theme, b"left_ptr\0".as_ptr());
+        }
+        if cursor.is_null() || (*cursor).image_count == 0 {
+            return;
+        }
+        let image = *(*cursor).images;
+        let buffer = get_buffer(image);
+        if buffer.is_null() {
+            return;
+        }
+        let surf = st.cursor_surface;
+        let mut attach: [u64; 3] = [buffer as usize as u64, 0, 0];
+        (st.marshal_array)(surf, 1, attach.as_mut_ptr()); // wl_surface::attach
+        let mut damage: [u64; 4] = [0, 0, (*image).width as u64, (*image).height as u64];
+        (st.marshal_array)(surf, 2, damage.as_mut_ptr()); // wl_surface::damage
+        (st.marshal_array)(surf, 6, ptr::null_mut()); // wl_surface::commit
+        let mut args: [u64; 4] = [
+            st.pointer_serial as u64,
+            surf as usize as u64,
+            (*image).hotspot_x as u64,
+            (*image).hotspot_y as u64,
+        ];
+        (st.marshal_array)(st.pointer, 0, args.as_mut_ptr()); // wl_pointer::set_cursor
     }
-    if !st.cursor_visible {
-        // wl_pointer::set_cursor(serial, NULL, 0, 0) hides the cursor
-        let mut args: [u64; 4] = [st.pointer_serial as u64, 0, 0, 0];
-        (st.marshal_array)(st.pointer, 0, args.as_mut_ptr());
-        return;
-    }
-    let (Some(get_cursor), Some(get_buffer)) = (st.cursor_get, st.cursor_get_buffer) else {
-        return;
-    };
-    if st.cursor_theme.is_null() || st.cursor_surface.is_null() {
-        return;
-    }
-    let mut cursor = get_cursor(st.cursor_theme, st.cursor_name.as_ptr());
-    if cursor.is_null() {
-        cursor = get_cursor(st.cursor_theme, b"left_ptr\0".as_ptr());
-    }
-    if cursor.is_null() || (*cursor).image_count == 0 {
-        return;
-    }
-    let image = *(*cursor).images;
-    let buffer = get_buffer(image);
-    if buffer.is_null() {
-        return;
-    }
-    let surf = st.cursor_surface;
-    let mut attach: [u64; 3] = [buffer as usize as u64, 0, 0];
-    (st.marshal_array)(surf, 1, attach.as_mut_ptr()); // wl_surface::attach
-    let mut damage: [u64; 4] = [0, 0, (*image).width as u64, (*image).height as u64];
-    (st.marshal_array)(surf, 2, damage.as_mut_ptr()); // wl_surface::damage
-    (st.marshal_array)(surf, 6, ptr::null_mut()); // wl_surface::commit
-    let mut args: [u64; 4] = [
-        st.pointer_serial as u64,
-        surf as usize as u64,
-        (*image).hotspot_x as u64,
-        (*image).hotspot_y as u64,
-    ];
-    (st.marshal_array)(st.pointer, 0, args.as_mut_ptr()); // wl_pointer::set_cursor
 }
 
 /// Locks the pointer and listens for relative motion while a grab is wanted, and releases
@@ -1182,7 +1184,7 @@ static LOCKED_POINTER_LISTENER: SyncFn2 = SyncFn2([
 ]);
 
 unsafe fn wl_state<'a>(data: *mut u8) -> &'a mut WaylandState {
-    &mut *(data as *mut WaylandState)
+    unsafe { &mut *(data as *mut WaylandState) }
 }
 
 /// Lets go of the pointer and everything made from it.
@@ -1754,71 +1756,80 @@ struct X11Input {
 impl X11Input {
     /// Returns `None` if there is no input method, not even the built-in one of Xlib.
     unsafe fn open(lib: *mut u8, display: *mut u8, window: u64) -> Option<X11Input> {
-        let names: [&[u8]; 12] = [
-            b"XSetLocaleModifiers\0",
-            b"XOpenIM\0",
-            b"XCreateIC\0",
-            b"Xutf8LookupString\0",
-            b"XFilterEvent\0",
-            b"XSetICFocus\0",
-            b"XUnsetICFocus\0",
-            b"XDestroyIC\0",
-            b"XCloseIM\0",
-            b"XVaCreateNestedList\0",
-            b"XSetICValues\0",
-            b"XFree\0",
-        ];
-        let mut f = [ptr::null_mut::<u8>(); 12];
-        for (slot, name) in f.iter_mut().zip(names.iter()) {
-            *slot = dlsym(lib, name.as_ptr());
-            if slot.is_null() {
+        unsafe {
+            let names: [&[u8]; 12] = [
+                b"XSetLocaleModifiers\0",
+                b"XOpenIM\0",
+                b"XCreateIC\0",
+                b"Xutf8LookupString\0",
+                b"XFilterEvent\0",
+                b"XSetICFocus\0",
+                b"XUnsetICFocus\0",
+                b"XDestroyIC\0",
+                b"XCloseIM\0",
+                b"XVaCreateNestedList\0",
+                b"XSetICValues\0",
+                b"XFree\0",
+            ];
+            let mut f = [ptr::null_mut::<u8>(); 12];
+            for (slot, name) in f.iter_mut().zip(names.iter()) {
+                *slot = dlsym(lib, name.as_ptr());
+                if slot.is_null() {
+                    return None;
+                }
+            }
+            // Xlib picks the input method by the locale of the process. LC_CTYPE only: other
+            // categories change how C libraries read and print numbers.
+            let _ = setlocale(0, b"\0".as_ptr());
+            let set_modifiers: extern "C" fn(*const u8) -> *mut u8 = transmute(f[0]);
+            let open_im: extern "C" fn(*mut u8, *mut u8, *mut u8, *mut u8) -> *mut u8 =
+                transmute(f[1]);
+            let _ = set_modifiers(b"\0".as_ptr());
+            let mut im = open_im(display, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+            if im.is_null() {
+                // The input method of XMODIFIERS is not running.
+                let _ = set_modifiers(b"@im=none\0".as_ptr());
+                im = open_im(display, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+            }
+            if im.is_null() {
                 return None;
             }
+            // XIMPreeditNothing | XIMStatusNothing: the input method shows its own window
+            let create_ic: extern "C" fn(
+                *mut u8,
+                *const u8,
+                u64,
+                *const u8,
+                u64,
+                *mut u8,
+            ) -> *mut u8 = transmute(f[2]);
+            let ic = create_ic(
+                im,
+                b"inputStyle\0".as_ptr(),
+                0x0408,
+                b"clientWindow\0".as_ptr(),
+                window,
+                ptr::null_mut(),
+            );
+            let close: extern "C" fn(*mut u8) -> i32 = transmute(f[8]);
+            if ic.is_null() {
+                let _ = close(im);
+                return None;
+            }
+            Some(X11Input {
+                im,
+                ic,
+                lookup: transmute(f[3]),
+                filter: transmute(f[4]),
+                focus: transmute(f[5]),
+                unfocus: transmute(f[6]),
+                destroy: transmute(f[7]),
+                close,
+                nested_list: transmute(f[9]),
+                set_values: transmute(f[10]),
+                free: transmute(f[11]),
+            })
         }
-        // Xlib picks the input method by the locale of the process. LC_CTYPE only: other
-        // categories change how C libraries read and print numbers.
-        let _ = setlocale(0, b"\0".as_ptr());
-        let set_modifiers: extern "C" fn(*const u8) -> *mut u8 = transmute(f[0]);
-        let open_im: extern "C" fn(*mut u8, *mut u8, *mut u8, *mut u8) -> *mut u8 = transmute(f[1]);
-        let _ = set_modifiers(b"\0".as_ptr());
-        let mut im = open_im(display, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
-        if im.is_null() {
-            // The input method of XMODIFIERS is not running.
-            let _ = set_modifiers(b"@im=none\0".as_ptr());
-            im = open_im(display, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
-        }
-        if im.is_null() {
-            return None;
-        }
-        // XIMPreeditNothing | XIMStatusNothing: the input method shows its own window
-        let create_ic: extern "C" fn(*mut u8, *const u8, u64, *const u8, u64, *mut u8) -> *mut u8 =
-            transmute(f[2]);
-        let ic = create_ic(
-            im,
-            b"inputStyle\0".as_ptr(),
-            0x0408,
-            b"clientWindow\0".as_ptr(),
-            window,
-            ptr::null_mut(),
-        );
-        let close: extern "C" fn(*mut u8) -> i32 = transmute(f[8]);
-        if ic.is_null() {
-            let _ = close(im);
-            return None;
-        }
-        Some(X11Input {
-            im,
-            ic,
-            lookup: transmute(f[3]),
-            filter: transmute(f[4]),
-            focus: transmute(f[5]),
-            unfocus: transmute(f[6]),
-            destroy: transmute(f[7]),
-            close,
-            nested_list: transmute(f[9]),
-            set_values: transmute(f[10]),
-            free: transmute(f[11]),
-        })
     }
 
     /// Moves the window of the input method to a point below the text cursor.
@@ -1929,272 +1940,276 @@ pub(crate) struct PlatformWindow {
 
 #[cfg(feature = "wayland")]
 unsafe fn try_open_wayland(attrs: &WindowAttributes) -> Option<LinuxBackend> {
-    let lib = dlopen(b"libwayland-client.so.0\0".as_ptr(), 2);
-    if lib.is_null() {
-        return None;
-    }
-    let conn_p = dlsym(lib, b"wl_display_connect\0".as_ptr());
-    let rt_p = dlsym(lib, b"wl_display_roundtrip\0".as_ptr());
-    let disp_p = dlsym(lib, b"wl_display_dispatch_pending\0".as_ptr());
-    let flush_p = dlsym(lib, b"wl_display_flush\0".as_ptr());
-    let disc_p = dlsym(lib, b"wl_display_disconnect\0".as_ptr());
-    let ma_p = dlsym(lib, b"wl_proxy_marshal_array\0".as_ptr());
-    let mac_p = dlsym(lib, b"wl_proxy_marshal_array_constructor\0".as_ptr());
-    let macv_p = dlsym(
-        lib,
-        b"wl_proxy_marshal_array_constructor_versioned\0".as_ptr(),
-    );
-    let add_l_p = dlsym(lib, b"wl_proxy_add_listener\0".as_ptr());
-    let dest_p = dlsym(lib, b"wl_proxy_destroy\0".as_ptr());
-    let reg_iface = dlsym(lib, b"wl_registry_interface\0".as_ptr()) as *const WlInterface;
-    let comp_iface = dlsym(lib, b"wl_compositor_interface\0".as_ptr()) as *const WlInterface;
-    let surf_iface = dlsym(lib, b"wl_surface_interface\0".as_ptr()) as *const WlInterface;
-    let seat_iface = dlsym(lib, b"wl_seat_interface\0".as_ptr()) as *const WlInterface;
-    let pointer_iface = dlsym(lib, b"wl_pointer_interface\0".as_ptr()) as *const WlInterface;
-    let keyboard_iface = dlsym(lib, b"wl_keyboard_interface\0".as_ptr()) as *const WlInterface;
-    let shm_iface = dlsym(lib, b"wl_shm_interface\0".as_ptr()) as *const WlInterface;
-    let get_fd_p = dlsym(lib, b"wl_display_get_fd\0".as_ptr());
-    let prep_p = dlsym(lib, b"wl_display_prepare_read\0".as_ptr());
-    let read_p = dlsym(lib, b"wl_display_read_events\0".as_ptr());
-    let cancel_p = dlsym(lib, b"wl_display_cancel_read\0".as_ptr());
-
-    if conn_p.is_null()
-        || rt_p.is_null()
-        || disp_p.is_null()
-        || flush_p.is_null()
-        || disc_p.is_null()
-        || ma_p.is_null()
-        || mac_p.is_null()
-        || macv_p.is_null()
-        || add_l_p.is_null()
-        || dest_p.is_null()
-        || reg_iface.is_null()
-        || comp_iface.is_null()
-        || surf_iface.is_null()
-    {
-        let _ = dlclose(lib);
-        return None;
-    }
-    let connect: extern "C" fn(*const u8) -> *mut u8 = transmute(conn_p);
-    let roundtrip: extern "C" fn(*mut u8) -> i32 = transmute(rt_p);
-    let dispatch_pending: FnWlDispatchPending = transmute(disp_p);
-    let flush: FnWlFlush = transmute(flush_p);
-    let disconnect: FnWlDisconnect = transmute(disc_p);
-    let marshal_array: FnWlMarshalArray = transmute(ma_p);
-    let marshal_ctor: extern "C" fn(*mut u8, u32, *mut u64, *const WlInterface) -> *mut u8 =
-        transmute(mac_p);
-    let marshal_ctor_ver: FnWlMarshalArrayCtorVer = transmute(macv_p);
-    let add_listener: FnWlAddListener = transmute(add_l_p);
-    let proxy_destroy: FnWlProxyDestroy = transmute(dest_p);
-
-    let display = connect(ptr::null());
-    if display.is_null() {
-        let _ = dlclose(lib);
-        return None;
-    }
-
-    let state = Box::into_raw(Box::new(WaylandState {
-        compositor: ptr::null_mut(),
-        xdg_wm_base: ptr::null_mut(),
-        compositor_iface: comp_iface,
-        marshal_array,
-        marshal_ctor_ver,
-        pending_resize: None,
-        close_requested: false,
-        configured: false,
-        marshal_ctor,
-        add_listener,
-        proxy_destroy,
-        seat_iface,
-        pointer_iface,
-        keyboard_iface,
-        shm_iface,
-        seat: ptr::null_mut(),
-        pointer: ptr::null_mut(),
-        keyboard: ptr::null_mut(),
-        shm: ptr::null_mut(),
-        relative_manager: ptr::null_mut(),
-        constraints: ptr::null_mut(),
-        relative_pointer: ptr::null_mut(),
-        locked_pointer: ptr::null_mut(),
-        surface: ptr::null_mut(),
-        pointer_serial: 0,
-        pointer_inside: false,
-        last_pos: None,
-        want_grab: false,
-        mods: 0,
-        xkb: super::xkb::Xkb::open(),
-        repeat: None,
-        text: TextInput {
-            manager: ptr::null_mut(),
-            object: ptr::null_mut(),
-            entered: false,
-            allowed: true,
-            area: None,
-            pending: PendingText::default(),
-            composing: false,
-        },
-        events: Vec::new(),
-        cursor_visible: true,
-        cursor_name: b"left_ptr\0",
-        cursor_lib: ptr::null_mut(),
-        cursor_theme: ptr::null_mut(),
-        cursor_surface: ptr::null_mut(),
-        cursor_get: None,
-        cursor_get_buffer: None,
-        cursor_theme_destroy: None,
-        display_fd: if get_fd_p.is_null() {
-            -1
-        } else {
-            let get_fd: FnWlDisplayFd = transmute(get_fd_p);
-            get_fd(display)
-        },
-        prepare_read: if prep_p.is_null() {
-            None
-        } else {
-            Some(transmute(prep_p))
-        },
-        read_events: if read_p.is_null() {
-            None
-        } else {
-            Some(transmute(read_p))
-        },
-        cancel_read: if cancel_p.is_null() {
-            None
-        } else {
-            Some(transmute(cancel_p))
-        },
-    }));
-
-    // wl_display::get_registry (opcode 1)
-    let mut reg_args: [u64; 1] = [0];
-    let registry = marshal_ctor(display, 1, reg_args.as_mut_ptr(), reg_iface);
-    if !registry.is_null() {
-        static REG_LISTENER: SyncFn2 = SyncFn2([
-            wl_registry_global as *const u8,
-            wl_registry_global_remove as *const u8,
-        ]);
-        let _ = add_listener(registry, REG_LISTENER.0.as_ptr(), state as *mut u8);
-        let _ = roundtrip(display);
-    }
-
-    let mut surface: *mut u8 = ptr::null_mut();
-    let mut xdg_surface: *mut u8 = ptr::null_mut();
-    let mut xdg_toplevel: *mut u8 = ptr::null_mut();
-
-    let comp = (*state).compositor;
-    let wm_base = (*state).xdg_wm_base;
-    if !wm_base.is_null() {
-        static WM_LISTENER: SyncFn1 = SyncFn1([xdg_wm_base_ping as *const u8]);
-        let _ = add_listener(wm_base, WM_LISTENER.0.as_ptr(), state as *mut u8);
-    }
-    if !comp.is_null() {
-        // wl_compositor::create_surface (opcode 0)
-        let mut s_args: [u64; 1] = [0];
-        surface = marshal_ctor(comp, 0, s_args.as_mut_ptr(), surf_iface);
-        (*state).surface = surface;
-        // a second surface carries the cursor image
-        let mut c_args: [u64; 1] = [0];
-        (*state).cursor_surface = marshal_ctor(comp, 0, c_args.as_mut_ptr(), surf_iface);
-    }
-    wl_load_cursor_theme(&mut *state);
-    if !surface.is_null() && !wm_base.is_null() {
-        // xdg_wm_base::get_xdg_surface (opcode 2)
-        let mut xs_args: [u64; 2] = [0, surface as usize as u64];
-        xdg_surface = marshal_ctor(
-            wm_base,
-            2,
-            xs_args.as_mut_ptr(),
-            &XDG_SURFACE_INTERFACE as *const WlInterface,
+    unsafe {
+        let lib = dlopen(b"libwayland-client.so.0\0".as_ptr(), 2);
+        if lib.is_null() {
+            return None;
+        }
+        let conn_p = dlsym(lib, b"wl_display_connect\0".as_ptr());
+        let rt_p = dlsym(lib, b"wl_display_roundtrip\0".as_ptr());
+        let disp_p = dlsym(lib, b"wl_display_dispatch_pending\0".as_ptr());
+        let flush_p = dlsym(lib, b"wl_display_flush\0".as_ptr());
+        let disc_p = dlsym(lib, b"wl_display_disconnect\0".as_ptr());
+        let ma_p = dlsym(lib, b"wl_proxy_marshal_array\0".as_ptr());
+        let mac_p = dlsym(lib, b"wl_proxy_marshal_array_constructor\0".as_ptr());
+        let macv_p = dlsym(
+            lib,
+            b"wl_proxy_marshal_array_constructor_versioned\0".as_ptr(),
         );
-        if !xdg_surface.is_null() {
-            static XS_LISTENER: SyncFn1 = SyncFn1([xdg_surface_configure as *const u8]);
-            let _ = add_listener(xdg_surface, XS_LISTENER.0.as_ptr(), state as *mut u8);
+        let add_l_p = dlsym(lib, b"wl_proxy_add_listener\0".as_ptr());
+        let dest_p = dlsym(lib, b"wl_proxy_destroy\0".as_ptr());
+        let reg_iface = dlsym(lib, b"wl_registry_interface\0".as_ptr()) as *const WlInterface;
+        let comp_iface = dlsym(lib, b"wl_compositor_interface\0".as_ptr()) as *const WlInterface;
+        let surf_iface = dlsym(lib, b"wl_surface_interface\0".as_ptr()) as *const WlInterface;
+        let seat_iface = dlsym(lib, b"wl_seat_interface\0".as_ptr()) as *const WlInterface;
+        let pointer_iface = dlsym(lib, b"wl_pointer_interface\0".as_ptr()) as *const WlInterface;
+        let keyboard_iface = dlsym(lib, b"wl_keyboard_interface\0".as_ptr()) as *const WlInterface;
+        let shm_iface = dlsym(lib, b"wl_shm_interface\0".as_ptr()) as *const WlInterface;
+        let get_fd_p = dlsym(lib, b"wl_display_get_fd\0".as_ptr());
+        let prep_p = dlsym(lib, b"wl_display_prepare_read\0".as_ptr());
+        let read_p = dlsym(lib, b"wl_display_read_events\0".as_ptr());
+        let cancel_p = dlsym(lib, b"wl_display_cancel_read\0".as_ptr());
 
-            // xdg_surface::get_toplevel (opcode 1)
-            let mut tl_args: [u64; 1] = [0];
-            xdg_toplevel = marshal_ctor(
-                xdg_surface,
-                1,
-                tl_args.as_mut_ptr(),
-                &XDG_TOPLEVEL_INTERFACE as *const WlInterface,
-            );
-            if !xdg_toplevel.is_null() {
-                static TL_LISTENER: SyncFn2 = SyncFn2([
-                    xdg_toplevel_configure as *const u8,
-                    xdg_toplevel_close as *const u8,
-                ]);
-                let _ = add_listener(xdg_toplevel, TL_LISTENER.0.as_ptr(), state as *mut u8);
+        if conn_p.is_null()
+            || rt_p.is_null()
+            || disp_p.is_null()
+            || flush_p.is_null()
+            || disc_p.is_null()
+            || ma_p.is_null()
+            || mac_p.is_null()
+            || macv_p.is_null()
+            || add_l_p.is_null()
+            || dest_p.is_null()
+            || reg_iface.is_null()
+            || comp_iface.is_null()
+            || surf_iface.is_null()
+        {
+            let _ = dlclose(lib);
+            return None;
+        }
+        let connect: extern "C" fn(*const u8) -> *mut u8 = transmute(conn_p);
+        let roundtrip: extern "C" fn(*mut u8) -> i32 = transmute(rt_p);
+        let dispatch_pending: FnWlDispatchPending = transmute(disp_p);
+        let flush: FnWlFlush = transmute(flush_p);
+        let disconnect: FnWlDisconnect = transmute(disc_p);
+        let marshal_array: FnWlMarshalArray = transmute(ma_p);
+        let marshal_ctor: extern "C" fn(*mut u8, u32, *mut u64, *const WlInterface) -> *mut u8 =
+            transmute(mac_p);
+        let marshal_ctor_ver: FnWlMarshalArrayCtorVer = transmute(macv_p);
+        let add_listener: FnWlAddListener = transmute(add_l_p);
+        let proxy_destroy: FnWlProxyDestroy = transmute(dest_p);
 
-                let ctitle = CString::new(attrs.title.as_str())
-                    .unwrap_or_else(|_| CString::new("Fero").unwrap());
-                let mut t_args: [u64; 1] = [ctitle.as_ptr() as usize as u64];
-                marshal_array(xdg_toplevel, 2, t_args.as_mut_ptr()); // set_title
-            }
-            // wl_surface::commit (opcode 6) so compositor sends initial configure
-            marshal_array(surface, 6, ptr::null_mut());
+        let display = connect(ptr::null());
+        if display.is_null() {
+            let _ = dlclose(lib);
+            return None;
+        }
+
+        let state = Box::into_raw(Box::new(WaylandState {
+            compositor: ptr::null_mut(),
+            xdg_wm_base: ptr::null_mut(),
+            compositor_iface: comp_iface,
+            marshal_array,
+            marshal_ctor_ver,
+            pending_resize: None,
+            close_requested: false,
+            configured: false,
+            marshal_ctor,
+            add_listener,
+            proxy_destroy,
+            seat_iface,
+            pointer_iface,
+            keyboard_iface,
+            shm_iface,
+            seat: ptr::null_mut(),
+            pointer: ptr::null_mut(),
+            keyboard: ptr::null_mut(),
+            shm: ptr::null_mut(),
+            relative_manager: ptr::null_mut(),
+            constraints: ptr::null_mut(),
+            relative_pointer: ptr::null_mut(),
+            locked_pointer: ptr::null_mut(),
+            surface: ptr::null_mut(),
+            pointer_serial: 0,
+            pointer_inside: false,
+            last_pos: None,
+            want_grab: false,
+            mods: 0,
+            xkb: super::xkb::Xkb::open(),
+            repeat: None,
+            text: TextInput {
+                manager: ptr::null_mut(),
+                object: ptr::null_mut(),
+                entered: false,
+                allowed: true,
+                area: None,
+                pending: PendingText::default(),
+                composing: false,
+            },
+            events: Vec::new(),
+            cursor_visible: true,
+            cursor_name: b"left_ptr\0",
+            cursor_lib: ptr::null_mut(),
+            cursor_theme: ptr::null_mut(),
+            cursor_surface: ptr::null_mut(),
+            cursor_get: None,
+            cursor_get_buffer: None,
+            cursor_theme_destroy: None,
+            display_fd: if get_fd_p.is_null() {
+                -1
+            } else {
+                let get_fd: FnWlDisplayFd = transmute(get_fd_p);
+                get_fd(display)
+            },
+            prepare_read: if prep_p.is_null() {
+                None
+            } else {
+                Some(transmute(prep_p))
+            },
+            read_events: if read_p.is_null() {
+                None
+            } else {
+                Some(transmute(read_p))
+            },
+            cancel_read: if cancel_p.is_null() {
+                None
+            } else {
+                Some(transmute(cancel_p))
+            },
+        }));
+
+        // wl_display::get_registry (opcode 1)
+        let mut reg_args: [u64; 1] = [0];
+        let registry = marshal_ctor(display, 1, reg_args.as_mut_ptr(), reg_iface);
+        if !registry.is_null() {
+            static REG_LISTENER: SyncFn2 = SyncFn2([
+                wl_registry_global as *const u8,
+                wl_registry_global_remove as *const u8,
+            ]);
+            let _ = add_listener(registry, REG_LISTENER.0.as_ptr(), state as *mut u8);
             let _ = roundtrip(display);
         }
-    }
 
-    Some(LinuxBackend::Wayland {
-        lib,
-        display,
-        registry,
-        surface,
-        xdg_surface,
-        xdg_toplevel,
-        state,
-        marshal_array,
-        proxy_destroy,
-        dispatch_pending,
-        flush,
-        disconnect,
-    })
+        let mut surface: *mut u8 = ptr::null_mut();
+        let mut xdg_surface: *mut u8 = ptr::null_mut();
+        let mut xdg_toplevel: *mut u8 = ptr::null_mut();
+
+        let comp = (*state).compositor;
+        let wm_base = (*state).xdg_wm_base;
+        if !wm_base.is_null() {
+            static WM_LISTENER: SyncFn1 = SyncFn1([xdg_wm_base_ping as *const u8]);
+            let _ = add_listener(wm_base, WM_LISTENER.0.as_ptr(), state as *mut u8);
+        }
+        if !comp.is_null() {
+            // wl_compositor::create_surface (opcode 0)
+            let mut s_args: [u64; 1] = [0];
+            surface = marshal_ctor(comp, 0, s_args.as_mut_ptr(), surf_iface);
+            (*state).surface = surface;
+            // a second surface carries the cursor image
+            let mut c_args: [u64; 1] = [0];
+            (*state).cursor_surface = marshal_ctor(comp, 0, c_args.as_mut_ptr(), surf_iface);
+        }
+        wl_load_cursor_theme(&mut *state);
+        if !surface.is_null() && !wm_base.is_null() {
+            // xdg_wm_base::get_xdg_surface (opcode 2)
+            let mut xs_args: [u64; 2] = [0, surface as usize as u64];
+            xdg_surface = marshal_ctor(
+                wm_base,
+                2,
+                xs_args.as_mut_ptr(),
+                &XDG_SURFACE_INTERFACE as *const WlInterface,
+            );
+            if !xdg_surface.is_null() {
+                static XS_LISTENER: SyncFn1 = SyncFn1([xdg_surface_configure as *const u8]);
+                let _ = add_listener(xdg_surface, XS_LISTENER.0.as_ptr(), state as *mut u8);
+
+                // xdg_surface::get_toplevel (opcode 1)
+                let mut tl_args: [u64; 1] = [0];
+                xdg_toplevel = marshal_ctor(
+                    xdg_surface,
+                    1,
+                    tl_args.as_mut_ptr(),
+                    &XDG_TOPLEVEL_INTERFACE as *const WlInterface,
+                );
+                if !xdg_toplevel.is_null() {
+                    static TL_LISTENER: SyncFn2 = SyncFn2([
+                        xdg_toplevel_configure as *const u8,
+                        xdg_toplevel_close as *const u8,
+                    ]);
+                    let _ = add_listener(xdg_toplevel, TL_LISTENER.0.as_ptr(), state as *mut u8);
+
+                    let ctitle = CString::new(attrs.title.as_str())
+                        .unwrap_or_else(|_| CString::new("Fero").unwrap());
+                    let mut t_args: [u64; 1] = [ctitle.as_ptr() as usize as u64];
+                    marshal_array(xdg_toplevel, 2, t_args.as_mut_ptr()); // set_title
+                }
+                // wl_surface::commit (opcode 6) so compositor sends initial configure
+                marshal_array(surface, 6, ptr::null_mut());
+                let _ = roundtrip(display);
+            }
+        }
+
+        Some(LinuxBackend::Wayland {
+            lib,
+            display,
+            registry,
+            surface,
+            xdg_surface,
+            xdg_toplevel,
+            state,
+            marshal_array,
+            proxy_destroy,
+            dispatch_pending,
+            flush,
+            disconnect,
+        })
+    }
 }
 
 /// Loads the user's cursor theme through libwayland-cursor (optional: without it the
 /// compositor's default cursor is left in place, and hiding still works).
 #[cfg(feature = "wayland")]
 unsafe fn wl_load_cursor_theme(st: &mut WaylandState) {
-    if st.shm.is_null() {
-        return;
+    unsafe {
+        if st.shm.is_null() {
+            return;
+        }
+        let lib = dlopen(b"libwayland-cursor.so.0\0".as_ptr(), 2);
+        if lib.is_null() {
+            return;
+        }
+        let load_p = dlsym(lib, b"wl_cursor_theme_load\0".as_ptr());
+        let get_p = dlsym(lib, b"wl_cursor_theme_get_cursor\0".as_ptr());
+        let buf_p = dlsym(lib, b"wl_cursor_image_get_buffer\0".as_ptr());
+        let destroy_p = dlsym(lib, b"wl_cursor_theme_destroy\0".as_ptr());
+        if load_p.is_null() || get_p.is_null() || buf_p.is_null() || destroy_p.is_null() {
+            let _ = dlclose(lib);
+            return;
+        }
+        let load: FnWlCursorThemeLoad = transmute(load_p);
+        let size = std::env::var("XCURSOR_SIZE")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(24);
+        let theme_name = std::env::var("XCURSOR_THEME")
+            .ok()
+            .and_then(|v| CString::new(v).ok());
+        let name_ptr = match theme_name {
+            Some(ref n) => n.as_ptr() as *const u8,
+            None => ptr::null(),
+        };
+        let theme = load(name_ptr, size, st.shm);
+        if theme.is_null() {
+            let _ = dlclose(lib);
+            return;
+        }
+        st.cursor_lib = lib;
+        st.cursor_theme = theme;
+        st.cursor_get = Some(transmute(get_p));
+        st.cursor_get_buffer = Some(transmute(buf_p));
+        st.cursor_theme_destroy = Some(transmute(destroy_p));
     }
-    let lib = dlopen(b"libwayland-cursor.so.0\0".as_ptr(), 2);
-    if lib.is_null() {
-        return;
-    }
-    let load_p = dlsym(lib, b"wl_cursor_theme_load\0".as_ptr());
-    let get_p = dlsym(lib, b"wl_cursor_theme_get_cursor\0".as_ptr());
-    let buf_p = dlsym(lib, b"wl_cursor_image_get_buffer\0".as_ptr());
-    let destroy_p = dlsym(lib, b"wl_cursor_theme_destroy\0".as_ptr());
-    if load_p.is_null() || get_p.is_null() || buf_p.is_null() || destroy_p.is_null() {
-        let _ = dlclose(lib);
-        return;
-    }
-    let load: FnWlCursorThemeLoad = transmute(load_p);
-    let size = std::env::var("XCURSOR_SIZE")
-        .ok()
-        .and_then(|v| v.trim().parse::<i32>().ok())
-        .filter(|&v| v > 0)
-        .unwrap_or(24);
-    let theme_name = std::env::var("XCURSOR_THEME")
-        .ok()
-        .and_then(|v| CString::new(v).ok());
-    let name_ptr = match theme_name {
-        Some(ref n) => n.as_ptr() as *const u8,
-        None => ptr::null(),
-    };
-    let theme = load(name_ptr, size, st.shm);
-    if theme.is_null() {
-        let _ = dlclose(lib);
-        return;
-    }
-    st.cursor_lib = lib;
-    st.cursor_theme = theme;
-    st.cursor_get = Some(transmute(get_p));
-    st.cursor_get_buffer = Some(transmute(buf_p));
-    st.cursor_theme_destroy = Some(transmute(destroy_p));
 }
 
 #[cfg(not(feature = "wayland"))]
@@ -2204,7 +2219,7 @@ unsafe fn try_open_wayland(_attrs: &WindowAttributes) -> Option<LinuxBackend> {
 
 #[cfg(feature = "x11")]
 unsafe fn dlopen_x11() -> *mut u8 {
-    dlopen(b"libX11.so.6\0".as_ptr(), 2)
+    unsafe { dlopen(b"libX11.so.6\0".as_ptr(), 2) }
 }
 
 #[cfg(not(feature = "x11"))]
@@ -3244,25 +3259,27 @@ mod tests {
         else {
             return;
         };
-        let st = &**state;
-        let (w, h) = (win.width as usize, win.height as usize);
-        let fd = memfd_create(b"window-test\0".as_ptr(), 0);
-        assert!(fd >= 0);
-        assert_eq!(ftruncate(fd, (w * h * 4) as i64), 0);
-        let pool_iface = dlsym(*lib, b"wl_shm_pool_interface\0".as_ptr()) as *const WlInterface;
-        let buffer_iface = dlsym(*lib, b"wl_buffer_interface\0".as_ptr()) as *const WlInterface;
-        let mut args: [u64; 3] = [0, fd as u64, (w * h * 4) as u64];
-        let pool = (st.marshal_ctor)(st.shm, 0, args.as_mut_ptr(), pool_iface);
-        assert!(!pool.is_null());
-        // offset, width, height, stride, XRGB8888
-        let mut args: [u64; 6] = [0, 0, w as u64, h as u64, (w * 4) as u64, 1];
-        let buffer = (st.marshal_ctor)(pool, 0, args.as_mut_ptr(), buffer_iface);
-        assert!(!buffer.is_null());
-        let mut attach: [u64; 3] = [buffer as usize as u64, 0, 0];
-        (st.marshal_array)(*surface, 1, attach.as_mut_ptr());
-        let mut damage: [u64; 4] = [0, 0, w as u64, h as u64];
-        (st.marshal_array)(*surface, 2, damage.as_mut_ptr());
-        (st.marshal_array)(*surface, 6, ptr::null_mut());
+        unsafe {
+            let st = &**state;
+            let (w, h) = (win.width as usize, win.height as usize);
+            let fd = memfd_create(b"window-test\0".as_ptr(), 0);
+            assert!(fd >= 0);
+            assert_eq!(ftruncate(fd, (w * h * 4) as i64), 0);
+            let pool_iface = dlsym(*lib, b"wl_shm_pool_interface\0".as_ptr()) as *const WlInterface;
+            let buffer_iface = dlsym(*lib, b"wl_buffer_interface\0".as_ptr()) as *const WlInterface;
+            let mut args: [u64; 3] = [0, fd as u64, (w * h * 4) as u64];
+            let pool = (st.marshal_ctor)(st.shm, 0, args.as_mut_ptr(), pool_iface);
+            assert!(!pool.is_null());
+            // offset, width, height, stride, XRGB8888
+            let mut args: [u64; 6] = [0, 0, w as u64, h as u64, (w * 4) as u64, 1];
+            let buffer = (st.marshal_ctor)(pool, 0, args.as_mut_ptr(), buffer_iface);
+            assert!(!buffer.is_null());
+            let mut attach: [u64; 3] = [buffer as usize as u64, 0, 0];
+            (st.marshal_array)(*surface, 1, attach.as_mut_ptr());
+            let mut damage: [u64; 4] = [0, 0, w as u64, h as u64];
+            (st.marshal_array)(*surface, 2, damage.as_mut_ptr());
+            (st.marshal_array)(*surface, 6, ptr::null_mut());
+        }
     }
 
     /// Types with a real input method. `tests/ime.sh` starts a desktop with one and sets
