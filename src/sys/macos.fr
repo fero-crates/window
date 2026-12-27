@@ -957,6 +957,7 @@ pub(crate) struct PlatformWindow {
     logical_height: u32,
     scale_factor: f64,
     visible: bool,
+    centered_once: bool,
     focused: bool,
     cursor_visible: bool,
     cursor_icon: CursorIcon,
@@ -1128,6 +1129,7 @@ impl PlatformWindow {
                 logical_height: attrs.height,
                 scale_factor,
                 visible: attrs.visible,
+                centered_once: attrs.visible,
                 focused: attrs.visible,
                 cursor_visible: true,
                 cursor_icon: CursorIcon::Default,
@@ -1239,14 +1241,24 @@ impl PlatformWindow {
     }
 
     pub(crate) fn set_visible(&mut self, visible: bool) {
+        self.visible = visible;
         unsafe {
             let _pool = AutoreleasePool::new();
             if visible {
+                // Promote an initially hidden (Prohibited-policy) app to Regular so macOS can
+                // activate it, make the window key, and deliver keyboard events.
+                let _ = msg1_bool_isize(self.app, sel(b"setActivationPolicy:\0"), 0);
+                if !self.centered_once {
+                    self.centered_once = true;
+                    msg0_void(self.ns_window, sel(b"center\0"));
+                }
+                msg1_void_id(self.ns_window, sel(b"makeFirstResponder:\0"), self.ns_view);
                 msg1_void_id(
                     self.ns_window,
                     sel(b"makeKeyAndOrderFront:\0"),
                     ptr::null_mut(),
                 );
+                msg1_void_bool(self.app, sel(b"activateIgnoringOtherApps:\0"), true);
             } else {
                 msg1_void_id(self.ns_window, sel(b"orderOut:\0"), ptr::null_mut());
             }
