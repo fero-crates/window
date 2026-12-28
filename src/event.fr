@@ -149,6 +149,14 @@ pub enum KeyCode {
     Digit8,
     /// `9` key.
     Digit9,
+    /// `-` / `_` key (US QWERTY minus/hyphen).
+    Minus,
+    /// `=` / `+` key (US QWERTY equal/plus).
+    Equal,
+    /// Numeric keypad `+` key.
+    NumpadAdd,
+    /// Numeric keypad `-` key.
+    NumpadSubtract,
     /// Escape key.
     Escape,
     /// Enter / Return key.
@@ -260,6 +268,29 @@ pub enum RawWindowHandle {
     WebCanvas(u32),
 }
 
+/// Unit / source granularity of an [`Event::MouseWheel`] scroll delta.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ScrollUnit {
+    /// Discrete scroll-wheel detents or lines (e.g. traditional mouse wheel notches).
+    Line,
+    /// Continuous high-precision logical-pixel scroll deltas (e.g. macOS trackpad or Magic
+    /// Mouse two-finger scrolling).
+    Pixel,
+}
+
+/// Lifecycle phase of a continuous trackpad or touch gesture (such as [`Event::PinchGesture`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum GesturePhase {
+    /// Gesture began (fingers touched / gesture recognized).
+    Started,
+    /// Gesture updated with a new incremental delta.
+    Moved,
+    /// Gesture ended normally (fingers lifted).
+    Ended,
+    /// Gesture was cancelled by the OS.
+    Cancelled,
+}
+
 /// Events produced by a [`crate::Window`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
@@ -300,11 +331,28 @@ pub enum Event {
         state: ElementState,
     },
     /// The scroll wheel or trackpad scrolled by `(delta_x, delta_y)`.
+    ///
+    /// When `unit` is [`ScrollUnit::Line`], deltas are in discrete wheel lines/notches
+    /// (positive `delta_y` scrolls up). When `unit` is [`ScrollUnit::Pixel`], deltas are in
+    /// continuous logical points/pixels from a trackpad or precision scrolling device.
     MouseWheel {
         /// Horizontal scroll delta.
         delta_x: f64,
         /// Vertical scroll delta.
         delta_y: f64,
+        /// Whether deltas are discrete wheel lines or continuous logical pixels.
+        unit: ScrollUnit,
+    },
+    /// Trackpad or touch pinch-to-zoom magnification gesture.
+    ///
+    /// `delta` is the incremental scale change for this event (`> 0.0` zooms in, `< 0.0` zooms
+    /// out; e.g. `0.05` corresponds to roughly `+5%` magnification, matching AppKit's
+    /// `NSEvent.magnification`).
+    PinchGesture {
+        /// Incremental magnification delta (`> 0.0` zooms in, `< 0.0` zooms out).
+        delta: f64,
+        /// Lifecycle phase of the gesture.
+        phase: GesturePhase,
     },
     /// A keyboard key was pressed or released.
     KeyboardInput {

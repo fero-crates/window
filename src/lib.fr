@@ -40,7 +40,8 @@ mod sys;
 pub use error::{WindowError, WindowResult};
 pub use event::{
     CursorIcon, ElementState, Event, GamepadAxis, GamepadButton, GamepadEvent, GamepadId,
-    GamepadState, ImeEvent, KeyCode, Modifiers, MouseButton, RawWindowHandle,
+    GamepadState, GesturePhase, ImeEvent, KeyCode, Modifiers, MouseButton, RawWindowHandle,
+    ScrollUnit,
 };
 use sys::PlatformWindow;
 

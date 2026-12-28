@@ -1,6 +1,7 @@
 use window::{
     ElementState, Event, GamepadAxis, GamepadButton, GamepadEvent, GamepadId, GamepadState,
-    ImeEvent, KeyCode, Modifiers, MouseButton, Window, WindowAttributes, WindowError,
+    GesturePhase, ImeEvent, KeyCode, Modifiers, MouseButton, ScrollUnit, Window, WindowAttributes,
+    WindowError,
 };
 
 #[test]
@@ -47,6 +48,31 @@ fn event_and_input_types() {
         }
     );
     assert_ne!(MouseButton::Left, MouseButton::Right);
+
+    let wheel_line = Event::MouseWheel {
+        delta_x: 0.0,
+        delta_y: 1.0,
+        unit: ScrollUnit::Line,
+    };
+    let wheel_pixel = Event::MouseWheel {
+        delta_x: 12.5,
+        delta_y: -8.0,
+        unit: ScrollUnit::Pixel,
+    };
+    assert_ne!(wheel_line, wheel_pixel);
+
+    let pinch_start = Event::PinchGesture {
+        delta: 0.0,
+        phase: GesturePhase::Started,
+    };
+    let pinch_move = Event::PinchGesture {
+        delta: 0.08,
+        phase: GesturePhase::Moved,
+    };
+    assert_ne!(pinch_start, pinch_move);
+
+    assert_ne!(KeyCode::Minus, KeyCode::Equal);
+    assert_ne!(KeyCode::NumpadAdd, KeyCode::NumpadSubtract);
 }
 
 #[cfg(target_os = "macos")]

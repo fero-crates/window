@@ -16,7 +16,8 @@ use crate::{
     WindowAttributes,
     error::{WindowError, WindowResult},
     event::{
-        CursorIcon, ElementState, Event, ImeEvent, KeyCode, Modifiers, MouseButton, RawWindowHandle,
+        CursorIcon, ElementState, Event, GesturePhase, ImeEvent, KeyCode, Modifiers, MouseButton,
+        RawWindowHandle, ScrollUnit,
     },
 };
 
@@ -892,6 +893,10 @@ fn map_macos_keycode(code: u16) -> KeyCode {
         26 => KeyCode::Digit7,
         28 => KeyCode::Digit8,
         25 => KeyCode::Digit9,
+        27 => KeyCode::Minus,
+        24 => KeyCode::Equal,
+        69 => KeyCode::NumpadAdd,
+        78 => KeyCode::NumpadSubtract,
         53 => KeyCode::Escape,
         36 => KeyCode::Enter,
         48 => KeyCode::Tab,
@@ -944,6 +949,34 @@ fn map_macos_modifiers(flags: usize) -> Modifiers {
         ctrl: (flags & (1 << 18)) != 0,
         alt: (flags & (1 << 19)) != 0,
         meta: (flags & (1 << 20)) != 0,
+    }
+}
+
+/// Maps AppKit `NSEventPhase` bitflags into a [`GesturePhase`].
+fn map_macos_gesture_phase(raw_phase: usize, delta: f64) -> Option<GesturePhase> {
+    if (raw_phase & 0x1) != 0 {
+        // NSEventPhaseBegan
+        Some(GesturePhase::Started)
+    } else if (raw_phase & 0x8) != 0 {
+        // NSEventPhaseEnded
+        Some(GesturePhase::Ended)
+    } else if (raw_phase & 0x10) != 0 {
+        // NSEventPhaseCancelled
+        Some(GesturePhase::Cancelled)
+    } else if (raw_phase & (0x4 | 0x2)) != 0 {
+        // NSEventPhaseChanged | NSEventPhaseStationary
+        Some(GesturePhase::Moved)
+    } else if (raw_phase & 0x20) != 0 {
+        // NSEventPhaseMayBegin: only emit if there is an actual non-zero delta
+        if delta != 0.0 {
+            Some(GesturePhase::Started)
+        } else {
+            None
+        }
+    } else if delta != 0.0 {
+        Some(GesturePhase::Moved)
+    } else {
+        None
     }
 }
 
@@ -1441,12 +1474,27 @@ impl PlatformWindow {
                     }
                 }
                 22 => {
+                    let precise = msg0_bool(ev, sel(b"hasPreciseScrollingDeltas\0"));
                     let dx = msg0_f64(ev, sel(b"scrollingDeltaX\0"));
                     let dy = msg0_f64(ev, sel(b"scrollingDeltaY\0"));
+                    let unit = if precise {
+                        ScrollUnit::Pixel
+                    } else {
+                        ScrollUnit::Line
+                    };
                     out.push(Event::MouseWheel {
                         delta_x: dx,
                         delta_y: dy,
+                        unit,
                     });
+                }
+                30 => {
+                    // NSEventTypeMagnify: trackpad two-finger pinch-to-zoom gesture.
+                    let delta = msg0_f64(ev, sel(b"magnification\0"));
+                    let raw_phase = msg0_usize(ev, sel(b"phase\0"));
+                    if let Some(phase) = map_macos_gesture_phase(raw_phase, delta) {
+                        out.push(Event::PinchGesture { delta, phase });
+                    }
                 }
                 10 | 11 | 12 => translate_key(ev, ty, self.ime_allowed, out),
                 _ => {}
@@ -1608,5 +1656,29 @@ mod tests {
             translate(12, 54, (1 << 20) | 0x10),
             key(KeyCode::MetaRight, down, false, true)
         );
+        assert_eq!(translate(10, 27, 0), key(KeyCode::Minus, down, false, false));
+        assert_eq!(translate(10, 24, 0), key(KeyCode::Equal, down, false, false));
+        assert_eq!(
+            translate(10, 69, 0),
+            key(KeyCode::NumpadAdd, down, false, false)
+        );
+        assert_eq!(
+            translate(10, 78, 0),
+            key(KeyCode::NumpadSubtract, down, false, false)
+        );
+    }
+
+    #[test]
+    fn gesture_phase_mapping() {
+        assert_eq!(map_macos_gesture_phase(0x1, 0.0), Some(GesturePhase::Started));
+        assert_eq!(map_macos_gesture_phase(0x4, 0.05), Some(GesturePhase::Moved));
+        assert_eq!(map_macos_gesture_phase(0x8, 0.0), Some(GesturePhase::Ended));
+        assert_eq!(
+            map_macos_gesture_phase(0x10, 0.0),
+            Some(GesturePhase::Cancelled)
+        );
+        assert_eq!(map_macos_gesture_phase(0x20, 0.0), None);
+        assert_eq!(map_macos_gesture_phase(0x0, 0.0), None);
+        assert_eq!(map_macos_gesture_phase(0x0, -0.02), Some(GesturePhase::Moved));
     }
 }

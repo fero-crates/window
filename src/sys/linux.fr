@@ -22,7 +22,8 @@ use crate::{
     WindowAttributes,
     error::{WindowError, WindowResult},
     event::{
-        CursorIcon, ElementState, Event, ImeEvent, KeyCode, Modifiers, MouseButton, RawWindowHandle,
+        CursorIcon, ElementState, Event, ImeEvent, KeyCode, Modifiers, MouseButton,
+        RawWindowHandle, ScrollUnit,
     },
 };
 
@@ -966,6 +967,10 @@ fn map_evdev_key(code: u32) -> KeyCode {
         9 => KeyCode::Digit8,
         10 => KeyCode::Digit9,
         11 => KeyCode::Digit0,
+        12 => KeyCode::Minus,
+        13 => KeyCode::Equal,
+        74 => KeyCode::NumpadSubtract,
+        78 => KeyCode::NumpadAdd,
         14 => KeyCode::Backspace,
         15 => KeyCode::Tab,
         16 => KeyCode::KeyQ,
@@ -1333,11 +1338,13 @@ extern "C" fn wl_pointer_axis(data: *mut u8, _p: *mut u8, _time: u32, axis: u32,
             st.events.push(Event::MouseWheel {
                 delta_x: 0.0,
                 delta_y: v,
+                unit: ScrollUnit::Line,
             });
         } else {
             st.events.push(Event::MouseWheel {
                 delta_x: v,
                 delta_y: 0.0,
+                unit: ScrollUnit::Line,
             });
         }
     }
@@ -1680,6 +1687,10 @@ fn map_x11_keysym(ks: u64, raw_code: u32) -> KeyCode {
         0x37 => KeyCode::Digit7,
         0x38 => KeyCode::Digit8,
         0x39 => KeyCode::Digit9,
+        0x002d | 0x005f => KeyCode::Minus,
+        0x003d | 0x002b => KeyCode::Equal,
+        0xffab => KeyCode::NumpadAdd,
+        0xffad => KeyCode::NumpadSubtract,
         0xff1b => KeyCode::Escape,
         0xff0d => KeyCode::Enter,
         0xff09 => KeyCode::Tab,
@@ -2984,7 +2995,11 @@ impl PlatformWindow {
                                         6 => (-1.0, 0.0),
                                         _ => (1.0, 0.0),
                                     };
-                                    events.push(Event::MouseWheel { delta_x, delta_y });
+                                    events.push(Event::MouseWheel {
+                                        delta_x,
+                                        delta_y,
+                                        unit: ScrollUnit::Line,
+                                    });
                                 }
                                 continue;
                             }

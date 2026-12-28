@@ -12,7 +12,8 @@ use crate::{
     WindowAttributes,
     error::{WindowError, WindowResult},
     event::{
-        CursorIcon, ElementState, Event, ImeEvent, KeyCode, Modifiers, MouseButton, RawWindowHandle,
+        CursorIcon, ElementState, Event, GesturePhase, ImeEvent, KeyCode, Modifiers, MouseButton,
+        RawWindowHandle, ScrollUnit,
     },
 };
 
@@ -148,6 +149,10 @@ fn map_dom_code(code: &str) -> KeyCode {
         "Digit7" => KeyCode::Digit7,
         "Digit8" => KeyCode::Digit8,
         "Digit9" => KeyCode::Digit9,
+        "Minus" => KeyCode::Minus,
+        "Equal" => KeyCode::Equal,
+        "NumpadAdd" => KeyCode::NumpadAdd,
+        "NumpadSubtract" => KeyCode::NumpadSubtract,
         "Escape" => KeyCode::Escape,
         "Enter" => KeyCode::Enter,
         "Tab" => KeyCode::Tab,
@@ -516,17 +521,27 @@ impl PlatformWindow {
             );
             listeners.push(f);
         }
-        // wheel
+        // wheel (including browser trackpad pinch-to-zoom delivered with `ctrlKey == true`)
         {
             let q = queue.clone();
             let f = Func::new(move |_this, args| {
                 if let Some(ev) = args.first() {
-                    let dx = ev.get("deltaX").float() / 24.0;
-                    let dy = ev.get("deltaY").float() / 24.0;
-                    q.lock().unwrap().push(Event::MouseWheel {
-                        delta_x: dx,
-                        delta_y: dy,
-                    });
+                    if ev.get("ctrlKey").bool() {
+                        let _ = ev.call("preventDefault", &[]);
+                        let delta = -ev.get("deltaY").float() * 0.01;
+                        q.lock().unwrap().push(Event::PinchGesture {
+                            delta,
+                            phase: GesturePhase::Moved,
+                        });
+                    } else {
+                        let dx = ev.get("deltaX").float() / 24.0;
+                        let dy = ev.get("deltaY").float() / 24.0;
+                        q.lock().unwrap().push(Event::MouseWheel {
+                            delta_x: dx,
+                            delta_y: dy,
+                            unit: ScrollUnit::Line,
+                        });
+                    }
                 }
                 Value::undefined()
             });

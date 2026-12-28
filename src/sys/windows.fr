@@ -11,7 +11,8 @@ use crate::{
     WindowAttributes,
     error::{WindowError, WindowResult},
     event::{
-        CursorIcon, ElementState, Event, ImeEvent, KeyCode, Modifiers, MouseButton, RawWindowHandle,
+        CursorIcon, ElementState, Event, ImeEvent, KeyCode, Modifiers, MouseButton,
+        RawWindowHandle, ScrollUnit,
     },
 };
 
@@ -653,6 +654,10 @@ fn map_win32_vk(vk: u32) -> KeyCode {
         0x37 => KeyCode::Digit7,
         0x38 => KeyCode::Digit8,
         0x39 => KeyCode::Digit9,
+        0xBD => KeyCode::Minus,
+        0xBB => KeyCode::Equal,
+        0x6B => KeyCode::NumpadAdd,
+        0x6D => KeyCode::NumpadSubtract,
         0x1B => KeyCode::Escape,
         0x0D => KeyCode::Enter,
         0x09 => KeyCode::Tab,
@@ -1344,6 +1349,7 @@ impl PlatformWindow {
                         events.push(Event::MouseWheel {
                             delta_x: 0.0,
                             delta_y: delta,
+                            unit: ScrollUnit::Line,
                         });
                     }
                     0x020E => {
@@ -1352,6 +1358,7 @@ impl PlatformWindow {
                         events.push(Event::MouseWheel {
                             delta_x: delta,
                             delta_y: 0.0,
+                            unit: ScrollUnit::Line,
                         });
                     }
                     0x020B | 0x020C => events.push(Event::MouseInput {
