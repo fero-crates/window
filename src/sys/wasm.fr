@@ -7,7 +7,7 @@ use std::{
 };
 
 #[cfg(feature = "gamepad")]
-use crate::event::{GamepadId, GamepadState};
+use crate::event::{GamepadButton, GamepadId, GamepadState};
 use crate::{
     WindowAttributes,
     error::{WindowError, WindowResult},
@@ -53,6 +53,29 @@ pub(crate) fn clipboard_set_text(text: &str) -> WindowResult<()> {
     Ok(())
 }
 
+/// The buttons in the order of the "standard" mapping of the Gamepad API; the triggers are read as
+/// axes.
+#[cfg(feature = "gamepad")]
+const STANDARD_BUTTONS: [Option<GamepadButton>; 17] = [
+    Some(GamepadButton::South),
+    Some(GamepadButton::East),
+    Some(GamepadButton::West),
+    Some(GamepadButton::North),
+    Some(GamepadButton::LeftBumper),
+    Some(GamepadButton::RightBumper),
+    None,
+    None,
+    Some(GamepadButton::Back),
+    Some(GamepadButton::Start),
+    Some(GamepadButton::LeftThumb),
+    Some(GamepadButton::RightThumb),
+    Some(GamepadButton::DPadUp),
+    Some(GamepadButton::DPadDown),
+    Some(GamepadButton::DPadLeft),
+    Some(GamepadButton::DPadRight),
+    Some(GamepadButton::Guide),
+];
+
 #[cfg(feature = "gamepad")]
 pub(crate) fn poll_gamepads() -> Vec<GamepadState> {
     let mut out = Vec::new();
@@ -81,15 +104,15 @@ pub(crate) fn poll_gamepads() -> Vec<GamepadState> {
             }
         };
         let btns = gp.get("buttons");
-        let btn_len = btns.get("length").int().max(0).min(16) as usize;
+        let btn_len = btns.get("length").int().max(0) as usize;
         let mut mask = 0u32;
         let mut lt = 0.0f32;
         let mut rt = 0.0f32;
-        for b in 0..btn_len {
+        for (b, which) in STANDARD_BUTTONS.iter().enumerate().take(btn_len) {
             let bo = btns.get(b.to_string().as_str());
             if bo.type_of() == Type::Object {
                 if bo.get("pressed").bool() {
-                    mask |= 1u32 << (b as u32);
+                    mask |= which.map_or(0, GamepadButton::mask);
                 }
                 if b == 6 {
                     lt = bo.get("value").float() as f32;
@@ -101,8 +124,9 @@ pub(crate) fn poll_gamepads() -> Vec<GamepadState> {
         out.push(GamepadState {
             id: GamepadId(i as u32),
             name,
-            left_stick: (ax(0), ax(1)),
-            right_stick: (ax(2), ax(3)),
+            // The browser counts down.
+            left_stick: (ax(0), -ax(1)),
+            right_stick: (ax(2), -ax(3)),
             left_trigger: lt,
             right_trigger: rt,
             buttons: mask,
@@ -277,6 +301,33 @@ fn create_ime_textarea(doc: &Value) -> Value {
     ta
 }
 
+/// Adds a listener, and keeps what is needed to take it away.
+fn listen(
+    all: &mut Vec<(Value, &'static str, Func)>,
+    target: &Value,
+    event: &'static str,
+    f: Func,
+) {
+    // Browsers take a wheel listener for one that never stops the page from scrolling.
+    let options = js_obj();
+    options.set("passive", false);
+    let _ = target.call(
+        "addEventListener",
+        &[Value::from(event), Value::from(&f), options],
+    );
+    all.push((target.clone(), event, f));
+}
+
+/// The scale of the display, at most 2.
+fn display_scale() -> f64 {
+    let dpr = global().get("devicePixelRatio");
+    if dpr.type_of() == Type::Number && dpr.float() > 0.0 {
+        dpr.float().min(2.0)
+    } else {
+        1.0
+    }
+}
+
 pub(crate) struct PlatformWindow {
     canvas: Value,
     ime_input: Value,
@@ -292,7 +343,7 @@ pub(crate) struct PlatformWindow {
     closed: bool,
     redraw_pending: bool,
     queue: Arc<Mutex<Vec<Event>>>,
-    _listeners: Vec<Func>,
+    listeners: Vec<(Value, &'static str, Func)>,
 }
 
 impl PlatformWindow {
@@ -309,12 +360,7 @@ impl PlatformWindow {
                 "browser document object not available".to_string(),
             ));
         }
-        let dpr = win.get("devicePixelRatio");
-        let scale = if dpr.type_of() == Type::Number && dpr.float() > 0.0 {
-            dpr.float().min(2.0)
-        } else {
-            1.0
-        };
+        let scale = display_scale();
 
         let (canvas, owned_canvas, logical_w, logical_h) = if let Some(ref cid) = attrs.canvas_id {
             let existing = doc.call("getElementById", &[Value::from(cid.as_str())]);
@@ -364,7 +410,7 @@ impl PlatformWindow {
         let ime_input = create_ime_textarea(&doc);
         let queue: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(Vec::new()));
         let composing: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
-        let mut listeners = Vec::new();
+        let mut listeners: Vec<(Value, &'static str, Func)> = Vec::new();
 
         // Bind keyboard listeners on canvas + hidden IME textarea (when embedded) or window.
         let kb_targets: Vec<Value> = if owned_canvas {
@@ -378,7 +424,7 @@ impl PlatformWindow {
             {
                 let q = queue.clone();
                 let comp = composing.clone();
-                let from_ime = !owned_canvas && tgt.equal(&ime_input);
+                let ime_ref = ime_input.clone();
                 let f = Func::new(move |_this, args| {
                     if let Some(ev) = args.first() {
                         let is_comp = ev.get("isComposing").bool()
@@ -397,7 +443,10 @@ impl PlatformWindow {
                             alt: ev.get("altKey").bool(),
                             meta: ev.get("metaKey").bool(),
                         };
-                        if is_nav_key(mapped) {
+                        // The hidden text field gives its text to the `input` listener. Its keys
+                        // also reach a listener on the window.
+                        let from_ime = ev.get("target").equal(&ime_ref);
+                        if is_nav_key(mapped) && !(from_ime && mapped == KeyCode::Space) {
                             let _ = ev.call("preventDefault", &[]);
                         }
                         let mut g = q.lock().unwrap();
@@ -418,11 +467,7 @@ impl PlatformWindow {
                     }
                     Value::undefined()
                 });
-                let _ = tgt.call(
-                    "addEventListener",
-                    &[Value::from("keydown"), Value::from(&f)],
-                );
-                listeners.push(f);
+                listen(&mut listeners, &tgt, "keydown", f);
             }
             // keyup
             {
@@ -444,8 +489,7 @@ impl PlatformWindow {
                     }
                     Value::undefined()
                 });
-                let _ = tgt.call("addEventListener", &[Value::from("keyup"), Value::from(&f)]);
-                listeners.push(f);
+                listen(&mut listeners, &tgt, "keyup", f);
             }
         }
 
@@ -468,11 +512,7 @@ impl PlatformWindow {
                 }
                 Value::undefined()
             });
-            let _ = canvas.call(
-                "addEventListener",
-                &[Value::from("pointermove"), Value::from(&f)],
-            );
-            listeners.push(f);
+            listen(&mut listeners, &canvas, "pointermove", f);
         }
         // pointerdown on canvas
         {
@@ -496,11 +536,7 @@ impl PlatformWindow {
                 }
                 Value::undefined()
             });
-            let _ = canvas.call(
-                "addEventListener",
-                &[Value::from("pointerdown"), Value::from(&f)],
-            );
-            listeners.push(f);
+            listen(&mut listeners, &canvas, "pointerdown", f);
         }
         // pointerup on window (ensures drags released outside canvas still end cleanly)
         {
@@ -515,11 +551,7 @@ impl PlatformWindow {
                 }
                 Value::undefined()
             });
-            let _ = win.call(
-                "addEventListener",
-                &[Value::from("pointerup"), Value::from(&f)],
-            );
-            listeners.push(f);
+            listen(&mut listeners, &win, "pointerup", f);
         }
         // wheel (including browser trackpad pinch-to-zoom delivered with `ctrlKey == true`)
         {
@@ -534,19 +566,40 @@ impl PlatformWindow {
                             phase: GesturePhase::Moved,
                         });
                     } else {
-                        let dx = ev.get("deltaX").float() / 24.0;
-                        let dy = ev.get("deltaY").float() / 24.0;
+                        // The canvas scrolls, not the page.
+                        let _ = ev.call("preventDefault", &[]);
+                        // The browser counts down and to the right, in pixels, lines or pages.
+                        let lines = match ev.get("deltaMode").int() {
+                            1 => -1.0,
+                            2 => -20.0,
+                            _ => -1.0 / 24.0,
+                        };
                         q.lock().unwrap().push(Event::MouseWheel {
-                            delta_x: dx,
-                            delta_y: dy,
+                            delta_x: ev.get("deltaX").float() * lines,
+                            delta_y: ev.get("deltaY").float() * lines,
                             unit: ScrollUnit::Line,
                         });
                     }
                 }
                 Value::undefined()
             });
-            let _ = canvas.call("addEventListener", &[Value::from("wheel"), Value::from(&f)]);
-            listeners.push(f);
+            listen(&mut listeners, &canvas, "wheel", f);
+        }
+        // The page or its tab got or lost the keyboard
+        for (name, focused) in [("focus", true), ("blur", false)] {
+            let q = queue.clone();
+            let win_ref = win.clone();
+            let f = Func::new(move |_this, args| {
+                // Not the focus of an element in the page
+                if args
+                    .first()
+                    .is_some_and(|ev| ev.get("target").equal(&win_ref))
+                {
+                    q.lock().unwrap().push(Event::Focused(focused));
+                }
+                Value::undefined()
+            });
+            listen(&mut listeners, &win, name, f);
         }
         // File drop: dragover / dragleave / drop
         {
@@ -558,11 +611,7 @@ impl PlatformWindow {
                 }
                 Value::undefined()
             });
-            let _ = canvas.call(
-                "addEventListener",
-                &[Value::from("dragover"), Value::from(&f)],
-            );
-            listeners.push(f);
+            listen(&mut listeners, &canvas, "dragover", f);
         }
         {
             let q = queue.clone();
@@ -570,11 +619,7 @@ impl PlatformWindow {
                 q.lock().unwrap().push(Event::HoveredFileCancelled);
                 Value::undefined()
             });
-            let _ = canvas.call(
-                "addEventListener",
-                &[Value::from("dragleave"), Value::from(&f)],
-            );
-            listeners.push(f);
+            listen(&mut listeners, &canvas, "dragleave", f);
         }
         {
             let q = queue.clone();
@@ -596,8 +641,7 @@ impl PlatformWindow {
                 }
                 Value::undefined()
             });
-            let _ = canvas.call("addEventListener", &[Value::from("drop"), Value::from(&f)]);
-            listeners.push(f);
+            listen(&mut listeners, &canvas, "drop", f);
         }
         // Real browser IME on hidden <textarea>: compositionstart / compositionupdate /
         // compositionend / input
@@ -609,11 +653,7 @@ impl PlatformWindow {
                 q.lock().unwrap().push(Event::Ime(ImeEvent::Enabled));
                 Value::undefined()
             });
-            let _ = ime_input.call(
-                "addEventListener",
-                &[Value::from("compositionstart"), Value::from(&f)],
-            );
-            listeners.push(f);
+            listen(&mut listeners, &ime_input, "compositionstart", f);
         }
         {
             let q = queue.clone();
@@ -626,11 +666,7 @@ impl PlatformWindow {
                 }
                 Value::undefined()
             });
-            let _ = ime_input.call(
-                "addEventListener",
-                &[Value::from("compositionupdate"), Value::from(&f)],
-            );
-            listeners.push(f);
+            listen(&mut listeners, &ime_input, "compositionupdate", f);
         }
         {
             let q = queue.clone();
@@ -649,11 +685,7 @@ impl PlatformWindow {
                 ta_ref.set("value", "");
                 Value::undefined()
             });
-            let _ = ime_input.call(
-                "addEventListener",
-                &[Value::from("compositionend"), Value::from(&f)],
-            );
-            listeners.push(f);
+            listen(&mut listeners, &ime_input, "compositionend", f);
         }
         {
             let q = queue.clone();
@@ -679,8 +711,7 @@ impl PlatformWindow {
                 }
                 Value::undefined()
             });
-            let _ = ime_input.call("addEventListener", &[Value::from("input"), Value::from(&f)]);
-            listeners.push(f);
+            listen(&mut listeners, &ime_input, "input", f);
         }
 
         Ok(PlatformWindow {
@@ -698,7 +729,7 @@ impl PlatformWindow {
             closed: false,
             redraw_pending: true,
             queue,
-            _listeners: listeners,
+            listeners,
         })
     }
 
@@ -784,7 +815,19 @@ impl PlatformWindow {
         }
     }
 
-    pub(crate) fn set_visible(&mut self, _visible: bool) {}
+    pub(crate) fn set_visible(&mut self, visible: bool) {
+        let style = self.canvas.get("style");
+        if style.type_of() == Type::Object {
+            style.set("display", if visible { "" } else { "none" });
+        }
+        // A canvas that was made hidden is not in the page yet.
+        if visible && self.owned_canvas && self.canvas.get("parentNode").type_of() != Type::Object {
+            let body = global().get("document").get("body");
+            if body.type_of() == Type::Object {
+                let _ = body.call("appendChild", &[self.canvas.clone()]);
+            }
+        }
+    }
 
     pub(crate) fn set_fullscreen(&mut self, fullscreen: bool) {
         if fullscreen {
@@ -843,7 +886,16 @@ impl PlatformWindow {
     }
 
     pub(crate) fn close(&mut self) {
+        if self.closed {
+            return;
+        }
         self.closed = true;
+        for (target, event, f) in std::mem::take(&mut self.listeners) {
+            let _ = target.call(
+                "removeEventListener",
+                &[Value::from(event), Value::from(&f)],
+            );
+        }
         let _ = self.ime_input.call("remove", &[]);
         if self.owned_canvas {
             let _ = self.canvas.call("remove", &[]);
@@ -859,11 +911,26 @@ impl PlatformWindow {
             let mut g = self.queue.lock().unwrap();
             events.append(&mut *g);
         }
+        for event in events.iter() {
+            if let Event::Focused(focused) = event {
+                self.focused = *focused;
+            }
+        }
+        // The user zoomed the page or moved it to another display.
+        let scale = display_scale();
+        let rescaled = (scale - self.scale_factor).abs() > 1e-6;
+        if rescaled {
+            self.scale_factor = scale;
+            events.push(Event::ScaleFactorChanged(scale));
+        }
         let cw = self.canvas.get("clientWidth").int().max(0) as u32;
         let ch = self.canvas.get("clientHeight").int().max(0) as u32;
-        if cw > 0 && ch > 0 && (cw != self.width || ch != self.height) {
+        let resized = cw > 0 && ch > 0 && (cw != self.width || ch != self.height);
+        if resized {
             self.width = cw;
             self.height = ch;
+        }
+        if resized || rescaled {
             let (pw, ph) = self.inner_size();
             self.canvas.set("width", pw as f64);
             self.canvas.set("height", ph as f64);
@@ -877,5 +944,11 @@ impl PlatformWindow {
             events.push(Event::RedrawRequested);
         }
         events
+    }
+}
+
+impl Drop for PlatformWindow {
+    fn drop(&mut self) {
+        self.close();
     }
 }

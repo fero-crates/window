@@ -32,6 +32,12 @@ fn main() -> window::WindowResult<()> {
 }
 ```
 
+`CloseRequested` closes the window unless the program calls `cancel_close()`, for example to ask whether changes are to be saved.
+
+Each window has its own events: windows of one program can be polled in any order.
+
+On Wayland the desktop decides about window decorations, and a window is visible from its first frame on (`set_visible` does nothing).
+
 ## Examples
 
 Run the basic window & input event loop example:
