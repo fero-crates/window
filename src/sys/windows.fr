@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use std::{collections::HashMap, mem::transmute, ptr, sync::Mutex};
 
 #[cfg(feature = "gamepad")]
-use crate::event::{GamepadId, GamepadState};
+use crate::event::{GamepadButton, GamepadId, GamepadState};
 use crate::{
     WindowAttributes,
     error::{WindowError, WindowResult},
@@ -74,34 +74,79 @@ struct MinMaxInfo {
 }
 
 static MIN_INNER_SIZES: Mutex<Option<HashMap<usize, (u32, u32)>>> = Mutex::new(None);
-static CURSOR_HIDDEN_HWNDS: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
+/// The cursor over the content of each window: the number of a system cursor, or 0 for none.
+static CURSORS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
 
-fn set_cursor_hidden_for_hwnd(hwnd: *mut u8, hidden: bool) {
-    if hwnd.is_null() {
-        return;
+/// What the messages of a window mean, until the window is asked for its events.
+///
+/// The messages of all windows of a thread come out of one queue, whichever window reads it.
+struct Input {
+    events: Vec<Event>,
+    focused: bool,
+    ime_allowed: bool,
+    cursor_grabbed: bool,
+    last_cursor: Option<(f64, f64)>,
+    /// First half of a character which `WM_CHAR` reports in two messages.
+    high_surrogate: u32,
+    /// DPI of the monitor currently hosting the window (96 = 100% scaling).
+    dpi: u32,
+}
+
+/// The open windows. No call that sends a message is made while this is locked.
+static INPUTS: Mutex<Option<HashMap<usize, Input>>> = Mutex::new(None);
+
+/// Runs `f` with the input of `hwnd`, unless that is not a window of this crate.
+fn with_input<R, F: FnOnce(&mut Input) -> R>(hwnd: *mut u8, f: F) -> Option<R> {
+    let mut all = INPUTS.lock().unwrap_or_else(|e| e.into_inner());
+    all.as_mut()?.get_mut(&(hwnd as usize)).map(f)
+}
+
+const IDC_ARROW: usize = 32512;
+
+fn cursor_id(icon: CursorIcon) -> usize {
+    match icon {
+        CursorIcon::Default => IDC_ARROW,
+        CursorIcon::Pointer => 32649,                     // IDC_HAND
+        CursorIcon::Text => 32513,                        // IDC_IBEAM
+        CursorIcon::ResizeH => 32644,                     // IDC_SIZEWE
+        CursorIcon::ResizeV => 32645,                     // IDC_SIZENS
+        CursorIcon::ResizeNwSe => 32642,                  // IDC_SIZENWSE
+        CursorIcon::Grab | CursorIcon::Grabbing => 32646, // IDC_SIZEALL
     }
-    if let Ok(mut guard) = CURSOR_HIDDEN_HWNDS.lock() {
-        let map = guard.get_or_insert_with(HashMap::new);
-        let key = hwnd as usize;
-        if hidden {
-            map.insert(key, true);
-        } else {
-            map.remove(&key);
+}
+
+/// Shows the system cursor `id`, or none if it is 0.
+unsafe fn show_cursor(id: usize) {
+    unsafe {
+        if id == 0 {
+            let _ = SetCursor(ptr::null_mut());
+            return;
+        }
+        let cursor = LoadCursorW(ptr::null_mut(), id as *const u16);
+        if !cursor.is_null() {
+            let _ = SetCursor(cursor);
         }
     }
 }
 
-fn cursor_hidden_for_hwnd(hwnd: *mut u8) -> bool {
-    if hwnd.is_null() {
-        return false;
+fn cursor_for_hwnd(hwnd: *mut u8) -> Option<usize> {
+    let guard = CURSORS.lock().ok()?;
+    guard.as_ref()?.get(&(hwnd as usize)).copied()
+}
+
+/// Forgets what is kept for a window that is about to be destroyed.
+fn forget_hwnd(hwnd: *mut u8) {
+    set_min_inner_size_for_hwnd(hwnd, None);
+    if let Ok(mut guard) = CURSORS.lock() {
+        if let Some(map) = guard.as_mut() {
+            map.remove(&(hwnd as usize));
+        }
     }
-    if let Ok(guard) = CURSOR_HIDDEN_HWNDS.lock() {
-        return guard
-            .as_ref()
-            .and_then(|map| map.get(&(hwnd as usize)).copied())
-            .unwrap_or(false);
+    if let Ok(mut guard) = INPUTS.lock() {
+        if let Some(map) = guard.as_mut() {
+            map.remove(&(hwnd as usize));
+        }
     }
-    false
 }
 
 fn set_min_inner_size_for_hwnd(hwnd: *mut u8, size: Option<(u32, u32)>) {
@@ -161,6 +206,8 @@ extern "C" {
     fn GlobalAlloc(flags: u32, bytes: usize) -> *mut u8;
     fn GlobalLock(hmem: *mut u8) -> *mut u8;
     fn GlobalUnlock(hmem: *mut u8) -> i32;
+    fn GlobalSize(hmem: *mut u8) -> usize;
+    fn GlobalFree(hmem: *mut u8) -> *mut u8;
 }
 
 #[link(name = "user32")]
@@ -183,6 +230,8 @@ extern "C" {
     fn ShowWindow(hwnd: *mut u8, cmd_show: i32) -> i32;
     fn LoadCursorW(hinstance: *mut u8, cursor_name: *const u16) -> *mut u8;
     fn SetCursor(hcursor: *mut u8) -> *mut u8;
+    fn SetCapture(hwnd: *mut u8) -> *mut u8;
+    fn ReleaseCapture() -> i32;
     fn ClipCursor(rect: *const Rect) -> i32;
     fn ClientToScreen(hwnd: *mut u8, point: *mut Point) -> i32;
     fn ScreenToClient(hwnd: *mut u8, point: *mut Point) -> i32;
@@ -263,18 +312,9 @@ struct CompositionForm {
     rc_area: Rect,
 }
 
-fn from_utf16_ptr(p: *const u16) -> String {
-    if p.is_null() {
-        return String::new();
-    }
-    let mut len = 0usize;
-    unsafe {
-        while *p.add(len) != 0 {
-            len += 1;
-        }
-        let slice = std::slice::from_raw_parts(p, len);
-        String::from_utf16_lossy(slice)
-    }
+/// The text in `units` up to the first zero.
+fn from_utf16_until_zero(units: &[u16]) -> String {
+    String::from_utf16_lossy(units.split(|&u| u == 0).next().unwrap_or(&[]))
 }
 
 pub(crate) fn clipboard_get_text() -> WindowResult<String> {
@@ -288,9 +328,15 @@ pub(crate) fn clipboard_get_text() -> WindowResult<String> {
         let hdata = GetClipboardData(13);
         let text = if !hdata.is_null() {
             let locked = GlobalLock(hdata) as *const u16;
-            let s = from_utf16_ptr(locked);
-            let _ = GlobalUnlock(hdata);
-            s
+            if locked.is_null() {
+                String::new()
+            } else {
+                // Another program may have left out the zero at the end.
+                let units = std::slice::from_raw_parts(locked, GlobalSize(hdata) / 2);
+                let text = from_utf16_until_zero(units);
+                let _ = GlobalUnlock(hdata);
+                text
+            }
         } else {
             String::new()
         };
@@ -318,13 +364,24 @@ pub(crate) fn clipboard_set_text(text: &str) -> WindowResult<()> {
             ));
         }
         let dst = GlobalLock(hmem) as *mut u16;
+        let mut done = false;
         if !dst.is_null() {
             ptr::copy_nonoverlapping(w.as_ptr(), dst, w.len());
             let _ = GlobalUnlock(hmem);
+            done = !SetClipboardData(13, hmem).is_null();
         }
-        let _ = SetClipboardData(13, hmem);
+        if !done {
+            // The system takes the memory only if it accepts the data.
+            let _ = GlobalFree(hmem);
+        }
         let _ = CloseClipboard();
-        Ok(())
+        if done {
+            Ok(())
+        } else {
+            Err(WindowError::Platform(
+                "Win32 SetClipboardData failed".to_string(),
+            ))
+        }
     }
 }
 
@@ -370,12 +427,37 @@ pub(crate) fn poll_gamepads() -> Vec<GamepadState> {
                     right_stick: (norm(g.thumb_rx), norm(g.thumb_ry)),
                     left_trigger: (g.left_trigger as f32) / 255.0,
                     right_trigger: (g.right_trigger as f32) / 255.0,
-                    buttons: g.buttons as u32,
+                    buttons: xinput_buttons(g.buttons),
                 });
             }
         }
     }
     out
+}
+
+/// The bits of XInput in the order of [`GamepadButton`]. It does not report the Guide button.
+#[cfg(feature = "gamepad")]
+fn xinput_buttons(bits: u16) -> u32 {
+    let table = [
+        (0x0001u16, GamepadButton::DPadUp),
+        (0x0002, GamepadButton::DPadDown),
+        (0x0004, GamepadButton::DPadLeft),
+        (0x0008, GamepadButton::DPadRight),
+        (0x0010, GamepadButton::Start),
+        (0x0020, GamepadButton::Back),
+        (0x0040, GamepadButton::LeftThumb),
+        (0x0080, GamepadButton::RightThumb),
+        (0x0100, GamepadButton::LeftBumper),
+        (0x0200, GamepadButton::RightBumper),
+        (0x1000, GamepadButton::South),
+        (0x2000, GamepadButton::East),
+        (0x4000, GamepadButton::West),
+        (0x8000, GamepadButton::North),
+    ];
+    table
+        .iter()
+        .filter(|(bit, _)| bits & bit != 0)
+        .fold(0, |all, (_, button)| all | button.mask())
 }
 
 /// Private queue message used to surface a close request to `poll_events`.
@@ -387,8 +469,16 @@ pub(crate) fn poll_gamepads() -> Vec<GamepadState> {
 const WM_FERO_CLOSE_REQUESTED: u32 = 0x0400 + 1; // WM_USER + 1
 const WM_FERO_FOCUSED: u32 = 0x0400 + 2;
 const WM_FERO_UNFOCUSED: u32 = 0x0400 + 3;
-const WM_FERO_IME_START: u32 = 0x0400 + 4;
-const WM_FERO_IME_END: u32 = 0x0400 + 5;
+
+const WM_IME_STARTCOMPOSITION: u32 = 0x010D;
+const WM_IME_ENDCOMPOSITION: u32 = 0x010E;
+const WM_IME_COMPOSITION: u32 = 0x010F;
+/// The text being composed is in the message.
+const GCS_COMPSTR: isize = 0x0008;
+/// Finished text is in the message.
+const GCS_RESULTSTR: isize = 0x0800;
+/// All flags for finished text: reading, clauses and so on.
+const GCS_RESULT: isize = 0x1E00;
 
 const USER_DEFAULT_SCREEN_DPI: u32 = 96;
 
@@ -475,6 +565,82 @@ fn physical_to_logical(v: u32, dpi: u32) -> u32 {
     ((v as f64) * (USER_DEFAULT_SCREEN_DPI as f64) / (dpi.max(1) as f64)).round() as u32
 }
 
+/// A text of the composition that the input method is working on.
+unsafe fn composition_text(hwnd: *mut u8, which: isize) -> Option<String> {
+    unsafe {
+        let imm = LoadLibraryA(b"imm32.dll\0".as_ptr());
+        if imm.is_null() {
+            return None;
+        }
+        let get_ctx_p = GetProcAddress(imm, b"ImmGetContext\0".as_ptr());
+        let get_str_p = GetProcAddress(imm, b"ImmGetCompositionStringW\0".as_ptr());
+        let rel_ctx_p = GetProcAddress(imm, b"ImmReleaseContext\0".as_ptr());
+        if get_ctx_p.is_null() || get_str_p.is_null() || rel_ctx_p.is_null() {
+            return None;
+        }
+        let get_ctx: extern "C" fn(*mut u8) -> *mut u8 = transmute(get_ctx_p);
+        let get_str: extern "C" fn(*mut u8, u32, *mut u8, u32) -> i32 = transmute(get_str_p);
+        let rel_ctx: extern "C" fn(*mut u8, *mut u8) -> i32 = transmute(rel_ctx_p);
+        let himc = get_ctx(hwnd);
+        if himc.is_null() {
+            return None;
+        }
+        let bytes = get_str(himc, which as u32, ptr::null_mut(), 0);
+        let mut text = None;
+        if bytes >= 0 {
+            let mut buf = vec![0u16; (bytes as usize) / 2];
+            if !buf.is_empty() {
+                let _ = get_str(
+                    himc,
+                    which as u32,
+                    buf.as_mut_ptr() as *mut u8,
+                    bytes as u32,
+                );
+            }
+            text = Some(String::from_utf16_lossy(&buf));
+        }
+        let _ = rel_ctx(hwnd, himc);
+        text
+    }
+}
+
+/// Reports what the input method does. Returns the flags that are left for the system, or `None`
+/// if there is nothing left to do.
+unsafe fn ime_message(hwnd: *mut u8, msg: u32, lp: isize) -> Option<isize> {
+    if !with_input(hwnd, |input| input.ime_allowed).unwrap_or(false) {
+        return Some(lp);
+    }
+    let push = |event: ImeEvent| {
+        let _ = with_input(hwnd, |input| input.events.push(Event::Ime(event)));
+    };
+    match msg {
+        WM_IME_STARTCOMPOSITION => push(ImeEvent::Enabled),
+        WM_IME_ENDCOMPOSITION => push(ImeEvent::Disabled),
+        _ => {
+            if lp & GCS_RESULTSTR != 0 {
+                if let Some(text) = unsafe { composition_text(hwnd, GCS_RESULTSTR) } {
+                    if !text.is_empty() {
+                        push(ImeEvent::Commit(text));
+                    }
+                }
+            }
+            if lp & GCS_COMPSTR != 0 {
+                if let Some(text) = unsafe { composition_text(hwnd, GCS_COMPSTR) } {
+                    push(ImeEvent::Preedit(text, None));
+                }
+            } else if lp == 0 {
+                push(ImeEvent::Preedit(String::new(), None)); // taken back
+            }
+            if lp & GCS_RESULTSTR != 0 {
+                // The system would send the finished text once more, as characters.
+                let left = lp & !GCS_RESULT;
+                return if left != 0 { Some(left) } else { None };
+            }
+        }
+    }
+    Some(lp)
+}
+
 extern "C" fn wnd_proc(hwnd: *mut u8, msg: u32, wp: usize, lp: isize) -> isize {
     if msg == 0x0010 {
         // WM_CLOSE
@@ -495,29 +661,28 @@ extern "C" fn wnd_proc(hwnd: *mut u8, msg: u32, wp: usize, lp: isize) -> isize {
         unsafe {
             let _ = PostMessageW(hwnd, WM_FERO_UNFOCUSED, 0, 0);
         }
-    } else if msg == 0x010D {
-        // WM_IME_STARTCOMPOSITION
-        unsafe {
-            let _ = PostMessageW(hwnd, WM_FERO_IME_START, 0, 0);
-        }
-    } else if msg == 0x010E {
-        // WM_IME_ENDCOMPOSITION
-        unsafe {
-            let _ = PostMessageW(hwnd, WM_FERO_IME_END, 0, 0);
-        }
+    } else if msg == WM_IME_STARTCOMPOSITION
+        || msg == WM_IME_ENDCOMPOSITION
+        || msg == WM_IME_COMPOSITION
+    {
+        return unsafe {
+            ime_message(hwnd, msg, lp).map_or(0, |left| DefWindowProcW(hwnd, msg, wp, left))
+        };
     } else if msg == 0x0112 && (wp & 0xFFF0) == 0xF100 && lp == 0 {
         // WM_SYSCOMMAND: suppress bare Alt / F10 SC_KEYMENU (0xF100) so the window menu does
         // not freeze the event loop, while still allowing DispatchMessageW to process Alt+Shift
         // IME layout switches and Alt+Tab normally.
         return 0;
     }
-    if msg == 0x0020 && (lp & 0xFFFF) == 1 && cursor_hidden_for_hwnd(hwnd) {
-        // WM_SETCURSOR over HTCLIENT: hide the OS cursor strictly inside the client area while
-        // keeping native OS cursors intact on the titlebar and window resize borders.
-        unsafe {
-            let _ = SetCursor(ptr::null_mut());
+    if msg == 0x0020 && (lp & 0xFFFF) == 1 {
+        // WM_SETCURSOR over HTCLIENT: the cursor of the window's content; the title bar and the
+        // borders keep their own.
+        if let Some(id) = cursor_for_hwnd(hwnd) {
+            unsafe {
+                show_cursor(id);
+            }
+            return 1;
         }
-        return 1;
     }
     if msg == 0x0024 && lp != 0 {
         // WM_GETMINMAXINFO: enforce logical minimum inner client size (DPI- & frame-aware).
@@ -699,12 +864,8 @@ pub(crate) struct PlatformWindow {
     height: u32,
     /// DPI of the monitor currently hosting the window (96 = 100% scaling).
     dpi: u32,
-    focused: bool,
     cursor_visible: bool,
     cursor_grabbed: bool,
-    last_cursor: Option<(f64, f64)>,
-    /// First half of a character which `WM_CHAR` reports in two messages.
-    high_surrogate: u32,
     fullscreen: bool,
     windowed_style: u32,
     windowed_ex_style: u32,
@@ -712,7 +873,6 @@ pub(crate) struct PlatformWindow {
     windowed_maximized: bool,
     cursor_icon: CursorIcon,
     ime_allowed: bool,
-    pending_events: Vec<Event>,
     closed: bool,
     redraw_pending: bool,
 }
@@ -783,6 +943,22 @@ impl PlatformWindow {
                     "CreateWindowExW returned null".to_string(),
                 ));
             }
+            INPUTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(HashMap::new)
+                .insert(
+                    hwnd as usize,
+                    Input {
+                        events: Vec::new(),
+                        focused: attrs.visible,
+                        ime_allowed: true,
+                        cursor_grabbed: false,
+                        last_cursor: None,
+                        high_surrogate: 0,
+                        dpi: dpi_for_hwnd(hwnd),
+                    },
+                );
             if let Some(min_sz) = attrs.min_inner_size {
                 set_min_inner_size_for_hwnd(hwnd, Some(min_sz));
             }
@@ -822,11 +998,8 @@ impl PlatformWindow {
                 width,
                 height,
                 dpi,
-                focused: attrs.visible,
                 cursor_visible: true,
                 cursor_grabbed: false,
-                last_cursor: None,
-                high_surrogate: 0,
                 fullscreen: false,
                 windowed_style: style,
                 windowed_ex_style: 0,
@@ -839,7 +1012,6 @@ impl PlatformWindow {
                 windowed_maximized: false,
                 cursor_icon: CursorIcon::Default,
                 ime_allowed: true,
-                pending_events: Vec::new(),
                 closed: false,
                 redraw_pending: true,
             })
@@ -880,53 +1052,38 @@ impl PlatformWindow {
     }
 
     pub(crate) fn is_focused(&self) -> bool {
-        self.focused
+        with_input(self.hwnd, |input| input.focused).unwrap_or(false)
     }
 
     pub(crate) fn set_cursor_visible(&mut self, visible: bool) {
         if self.cursor_visible != visible {
             self.cursor_visible = visible;
-            set_cursor_hidden_for_hwnd(self.hwnd, !visible);
-            unsafe {
-                let mut pt = Point { x: 0, y: 0 };
-                let mut cr = Rect {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                };
-                let in_client = GetCursorPos(&mut pt as *mut Point) != 0
-                    && ScreenToClient(self.hwnd, &mut pt as *mut Point) != 0
-                    && GetClientRect(self.hwnd, &mut cr as *mut Rect) != 0
-                    && pt.x >= cr.left
-                    && pt.x < cr.right
-                    && pt.y >= cr.top
-                    && pt.y < cr.bottom;
-                if in_client {
-                    if !visible {
-                        let _ = SetCursor(ptr::null_mut());
-                    } else {
-                        let hc = LoadCursorW(ptr::null_mut(), 32512 as *const u16);
-                        if !hc.is_null() {
-                            let _ = SetCursor(hc);
-                        }
-                    }
-                }
-            }
+            self.update_cursor();
         }
     }
 
     pub(crate) fn set_cursor_icon(&mut self, icon: CursorIcon) {
-        self.cursor_icon = icon;
-        if !self.cursor_visible {
+        if self.cursor_icon != icon {
+            self.cursor_icon = icon;
+            self.update_cursor();
+        }
+    }
+
+    /// Keeps the wanted cursor for `WM_SETCURSOR`, and shows it now if the pointer is over the
+    /// content; the borders of the window keep their arrows.
+    fn update_cursor(&self) {
+        if self.hwnd.is_null() {
             return;
         }
-        if icon == CursorIcon::Default {
-            return;
+        let id = if self.cursor_visible {
+            cursor_id(self.cursor_icon)
+        } else {
+            0
+        };
+        if let Ok(mut guard) = CURSORS.lock() {
+            let map = guard.get_or_insert_with(HashMap::new);
+            map.insert(self.hwnd as usize, id);
         }
-        // Only override the OS cursor while the pointer is inside the client area so Win32's
-        // native non-client resize arrows (`HTLEFT`/`HTRIGHT`/`HTBOTTOMRIGHT`, etc.) remain
-        // intact when hovering over window borders.
         unsafe {
             let mut pt = Point { x: 0, y: 0 };
             let mut cr = Rect {
@@ -938,22 +1095,12 @@ impl PlatformWindow {
             if GetCursorPos(&mut pt as *mut Point) != 0
                 && ScreenToClient(self.hwnd, &mut pt as *mut Point) != 0
                 && GetClientRect(self.hwnd, &mut cr as *mut Rect) != 0
-                && (pt.x < cr.left || pt.x >= cr.right || pt.y < cr.top || pt.y >= cr.bottom)
+                && pt.x >= cr.left
+                && pt.x < cr.right
+                && pt.y >= cr.top
+                && pt.y < cr.bottom
             {
-                return;
-            }
-            let idc: usize = match icon {
-                CursorIcon::Default => 32512,                     // IDC_ARROW
-                CursorIcon::Pointer => 32649,                     // IDC_HAND
-                CursorIcon::Text => 32513,                        // IDC_IBEAM
-                CursorIcon::ResizeH => 32644,                     // IDC_SIZEWE
-                CursorIcon::ResizeV => 32645,                     // IDC_SIZENS
-                CursorIcon::ResizeNwSe => 32642,                  // IDC_SIZENWSE
-                CursorIcon::Grab | CursorIcon::Grabbing => 32646, // IDC_SIZEALL
-            };
-            let hc = LoadCursorW(ptr::null_mut(), idc as *const u16);
-            if !hc.is_null() {
-                let _ = SetCursor(hc);
+                show_cursor(id);
             }
         }
     }
@@ -966,7 +1113,10 @@ impl PlatformWindow {
             return;
         }
         self.cursor_grabbed = grabbed;
-        self.last_cursor = None;
+        let _ = with_input(self.hwnd, |input| {
+            input.cursor_grabbed = grabbed;
+            input.last_cursor = None;
+        });
         unsafe {
             let dev = RawInputDevice {
                 usage_page: 0x01, // HID_USAGE_PAGE_GENERIC
@@ -1110,7 +1260,7 @@ impl PlatformWindow {
                     let _ = ShowWindow(self.hwnd, 3); // SW_MAXIMIZE fallback
                 }
             } else {
-                let restore_style = (self.windowed_style & !WS_POPUP) | WS_VISIBLE;
+                let restore_style = self.windowed_style | WS_VISIBLE;
                 let _ = SetWindowLongW(self.hwnd, GWL_STYLE, restore_style as i32);
                 let _ = SetWindowLongW(self.hwnd, GWL_EXSTYLE, self.windowed_ex_style as i32);
                 let r = self.windowed_rect;
@@ -1133,11 +1283,27 @@ impl PlatformWindow {
     pub(crate) fn set_ime_allowed(&mut self, allowed: bool) {
         if self.ime_allowed != allowed {
             self.ime_allowed = allowed;
-            self.pending_events.push(Event::Ime(if allowed {
-                ImeEvent::Enabled
-            } else {
-                ImeEvent::Disabled
-            }));
+            let _ = with_input(self.hwnd, |input| {
+                input.ime_allowed = allowed;
+                input.events.push(Event::Ime(if allowed {
+                    ImeEvent::Enabled
+                } else {
+                    ImeEvent::Disabled
+                }));
+            });
+            // Without this the input method would still take the keys, of a game for example.
+            unsafe {
+                let imm = LoadLibraryA(b"imm32.dll\0".as_ptr());
+                if !imm.is_null() {
+                    let p = GetProcAddress(imm, b"ImmAssociateContextEx\0".as_ptr());
+                    if !p.is_null() {
+                        let f: extern "C" fn(*mut u8, *mut u8, u32) -> i32 = transmute(p);
+                        // IACE_DEFAULT brings the input method back, no context takes it away.
+                        let flags = if allowed { 0x0010 } else { 0 };
+                        let _ = f(self.hwnd, ptr::null_mut(), flags);
+                    }
+                }
+            }
         }
     }
 
@@ -1187,8 +1353,7 @@ impl PlatformWindow {
     pub(crate) fn close(&mut self) {
         self.closed = true;
         if !self.hwnd.is_null() {
-            set_min_inner_size_for_hwnd(self.hwnd, None);
-            set_cursor_hidden_for_hwnd(self.hwnd, false);
+            forget_hwnd(self.hwnd);
             unsafe {
                 let _ = DestroyWindow(self.hwnd);
             }
@@ -1197,9 +1362,8 @@ impl PlatformWindow {
     }
 
     pub(crate) fn poll_events(&mut self) -> Vec<Event> {
-        let mut events = std::mem::take(&mut self.pending_events);
         if self.closed {
-            return events;
+            return Vec::new();
         }
         unsafe {
             let mut msg = Msg {
@@ -1215,245 +1379,32 @@ impl PlatformWindow {
             // "CicMarshalWndClass") and thread messages to every GUI thread. Filtering
             // `PeekMessageW` to `self.hwnd` starves those hidden windows and stalls Chinese/CJK
             // IME focus handoff across other applications when the user switches away.
+            // What belongs to another window of this crate is kept for it.
             while PeekMessageW(&mut msg as *mut Msg, ptr::null_mut(), 0, 0, 1) != 0 {
                 if msg.message == 0x0012 {
                     // WM_QUIT (thread-level quit message; hwnd is NULL)
-                    self.closed = true;
-                    events.push(Event::CloseRequested);
+                    let _ = with_input(self.hwnd, |input| input.events.push(Event::CloseRequested));
                     continue;
                 }
-                if msg.hwnd != self.hwnd {
-                    let _ = TranslateMessage(&msg as *const Msg);
-                    let _ = DispatchMessageW(&msg as *const Msg);
-                    continue;
-                }
+                let _ = with_input(msg.hwnd, |input| translate_message(&msg, input));
                 match msg.message {
-                    WM_FERO_CLOSE_REQUESTED => {
-                        self.closed = true;
-                        events.push(Event::CloseRequested);
+                    // A drag goes on, and ends, when the pointer has left the window.
+                    0x0201 | 0x0204 | 0x0207 | 0x020B => {
+                        let _ = SetCapture(msg.hwnd);
                     }
-                    0x0007 | WM_FERO_FOCUSED => {
-                        self.focused = true;
-                        events.push(Event::Focused(true));
-                    }
-                    0x0008 | WM_FERO_UNFOCUSED => {
-                        self.focused = false;
-                        events.push(Event::Focused(false));
-                    }
-                    // WM_KEYDOWN, and WM_SYSKEYDOWN for F10 and keys pressed with Alt
-                    0x0100 | 0x0104 => events.push(Event::KeyboardInput {
-                        key: message_key(&msg),
-                        state: ElementState::Pressed,
-                        modifiers: active_modifiers(),
-                    }),
-                    // WM_KEYUP, WM_SYSKEYUP
-                    0x0101 | 0x0105 => events.push(Event::KeyboardInput {
-                        key: message_key(&msg),
-                        state: ElementState::Released,
-                        modifiers: active_modifiers(),
-                    }),
-                    0x0102 => {
-                        // WM_CHAR carries UTF-16: other planes arrive as two messages
-                        let unit = msg.w_param as u32;
-                        let high = std::mem::take(&mut self.high_surrogate);
-                        let code = match unit {
-                            0xd800..=0xdbff => {
-                                self.high_surrogate = unit;
-                                0
-                            }
-                            0xdc00..=0xdfff if high != 0 => {
-                                0x10000 + ((high - 0xd800) << 10) + (unit - 0xdc00)
-                            }
-                            _ => unit,
-                        };
-                        if let Some(ch) = char::from_u32(code).filter(|c| !c.is_control()) {
-                            events.push(Event::CharInput(ch));
-                        }
-                    }
-                    0x0200 => {
-                        // WM_MOUSEMOVE carries physical client pixels; events use logical
-                        // coordinates (see `Event::CursorMoved`), like the macOS backend.
-                        let scale = (self.dpi as f64) / (USER_DEFAULT_SCREEN_DPI as f64);
-                        let x = ((msg.l_param & 0xffff) as i16) as f64 / scale;
-                        let y = (((msg.l_param >> 16) & 0xffff) as i16) as f64 / scale;
-                        events.push(Event::CursorMoved { x, y });
-                        if self.cursor_grabbed {
-                            // motion comes from WM_INPUT while grabbed
-                        } else if let Some((lx, ly)) = self.last_cursor {
-                            let dx = x - lx;
-                            let dy = y - ly;
-                            if dx != 0.0 || dy != 0.0 {
-                                events.push(Event::MouseMotion { dx, dy });
-                            }
-                        }
-                        if !self.cursor_grabbed {
-                            self.last_cursor = Some((x, y));
-                        }
-                    }
-                    WM_INPUT => {
-                        if self.cursor_grabbed {
-                            // RAWINPUT: header (24 bytes) + RAWMOUSE { usFlags u16, pad,
-                            // buttons u32, ulRawButtons u32, lLastX i32, lLastY i32, extra u32 }
-                            let mut buf = [0u8; 64];
-                            let mut size = buf.len() as u32;
-                            let got = GetRawInputData(
-                                msg.l_param as *mut u8,
-                                RID_INPUT,
-                                buf.as_mut_ptr(),
-                                &mut size as *mut u32,
-                                RAW_INPUT_HEADER_SIZE,
-                            );
-                            let rd = |o: usize| {
-                                i32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]])
-                            };
-                            let is_mouse = rd(0) == 0; // RIM_TYPEMOUSE
-                            let absolute = buf[24] & 1 != 0; // MOUSE_MOVE_ABSOLUTE
-                            if got != 0xffff_ffff && got >= 44 && is_mouse && !absolute {
-                                let dx = rd(36);
-                                let dy = rd(40);
-                                if dx != 0 || dy != 0 {
-                                    events.push(Event::MouseMotion {
-                                        dx: dx as f64,
-                                        dy: dy as f64,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    0x0201 => events.push(Event::MouseInput {
-                        button: MouseButton::Left,
-                        state: ElementState::Pressed,
-                    }),
-                    0x0202 => events.push(Event::MouseInput {
-                        button: MouseButton::Left,
-                        state: ElementState::Released,
-                    }),
-                    0x0204 => events.push(Event::MouseInput {
-                        button: MouseButton::Right,
-                        state: ElementState::Pressed,
-                    }),
-                    0x0205 => events.push(Event::MouseInput {
-                        button: MouseButton::Right,
-                        state: ElementState::Released,
-                    }),
-                    0x0207 => events.push(Event::MouseInput {
-                        button: MouseButton::Middle,
-                        state: ElementState::Pressed,
-                    }),
-                    0x0208 => events.push(Event::MouseInput {
-                        button: MouseButton::Middle,
-                        state: ElementState::Released,
-                    }),
-                    0x020A => {
-                        let delta = (((msg.w_param >> 16) & 0xffff) as i16) as f64 / 120.0;
-                        events.push(Event::MouseWheel {
-                            delta_x: 0.0,
-                            delta_y: delta,
-                            unit: ScrollUnit::Line,
-                        });
-                    }
-                    0x020E => {
-                        // WM_MOUSEHWHEEL
-                        let delta = (((msg.w_param >> 16) & 0xffff) as i16) as f64 / 120.0;
-                        events.push(Event::MouseWheel {
-                            delta_x: delta,
-                            delta_y: 0.0,
-                            unit: ScrollUnit::Line,
-                        });
-                    }
-                    0x020B | 0x020C => events.push(Event::MouseInput {
-                        // WM_XBUTTONDOWN, WM_XBUTTONUP: back is 3, forward is 4
-                        button: MouseButton::Other(((msg.w_param >> 16) & 0xffff) as u16 + 2),
-                        state: if msg.message == 0x020B {
-                            ElementState::Pressed
-                        } else {
-                            ElementState::Released
-                        },
-                    }),
-                    0x010D | WM_FERO_IME_START => {
-                        if self.ime_allowed {
-                            events.push(Event::Ime(ImeEvent::Enabled));
-                        }
-                    }
-                    0x010E | WM_FERO_IME_END => {
-                        if self.ime_allowed {
-                            events.push(Event::Ime(ImeEvent::Disabled));
-                        }
-                    }
-                    0x010F => {
-                        if self.ime_allowed {
-                            let imm = LoadLibraryA(b"imm32.dll\0".as_ptr());
-                            if !imm.is_null() {
-                                let get_ctx_p = GetProcAddress(imm, b"ImmGetContext\0".as_ptr());
-                                let get_str_p =
-                                    GetProcAddress(imm, b"ImmGetCompositionStringW\0".as_ptr());
-                                let rel_ctx_p =
-                                    GetProcAddress(imm, b"ImmReleaseContext\0".as_ptr());
-                                if !get_ctx_p.is_null()
-                                    && !get_str_p.is_null()
-                                    && !rel_ctx_p.is_null()
-                                {
-                                    let get_ctx: extern "C" fn(*mut u8) -> *mut u8 =
-                                        transmute(get_ctx_p);
-                                    let get_str: extern "C" fn(*mut u8, u32, *mut u8, u32) -> i32 =
-                                        transmute(get_str_p);
-                                    let rel_ctx: extern "C" fn(*mut u8, *mut u8) -> i32 =
-                                        transmute(rel_ctx_p);
-                                    let himc = get_ctx(self.hwnd);
-                                    if !himc.is_null() {
-                                        // GCS_RESULTSTR = 0x0800, GCS_COMPSTR = 0x0008
-                                        let is_result = (msg.l_param & 0x0800) != 0;
-                                        let flag = if is_result { 0x0800u32 } else { 0x0008u32 };
-                                        let bytes = get_str(himc, flag, ptr::null_mut(), 0);
-                                        if bytes > 0 {
-                                            let mut buf = vec![0u16; (bytes as usize) / 2];
-                                            let _ = get_str(
-                                                himc,
-                                                flag,
-                                                buf.as_mut_ptr() as *mut u8,
-                                                bytes as u32,
-                                            );
-                                            let s = String::from_utf16_lossy(&buf);
-                                            if is_result {
-                                                events.push(Event::Ime(ImeEvent::Commit(s)));
-                                            } else {
-                                                events.push(Event::Ime(ImeEvent::Preedit(s, None)));
-                                            }
-                                        }
-                                        let _ = rel_ctx(self.hwnd, himc);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    0x0233 => {
-                        // WM_DROPFILES
-                        let hdrop = msg.w_param as *mut u8;
-                        let shell32 = LoadLibraryA(b"shell32.dll\0".as_ptr());
-                        if !shell32.is_null() {
-                            let qf_p = GetProcAddress(shell32, b"DragQueryFileW\0".as_ptr());
-                            let df_p = GetProcAddress(shell32, b"DragFinish\0".as_ptr());
-                            if !qf_p.is_null() && !df_p.is_null() {
-                                let qf: extern "C" fn(*mut u8, u32, *mut u16, u32) -> u32 =
-                                    transmute(qf_p);
-                                let df: extern "C" fn(*mut u8) = transmute(df_p);
-                                let count = qf(hdrop, 0xffff_ffff, ptr::null_mut(), 0);
-                                for i in 0..count {
-                                    let len = qf(hdrop, i, ptr::null_mut(), 0);
-                                    let mut buf = vec![0u16; len as usize + 1];
-                                    let _ = qf(hdrop, i, buf.as_mut_ptr(), buf.len() as u32);
-                                    let path = String::from_utf16_lossy(&buf[..len as usize]);
-                                    events.push(Event::DroppedFile(path));
-                                }
-                                df(hdrop);
-                            }
-                        }
+                    // MK_LBUTTON, MK_RBUTTON, MK_MBUTTON, MK_XBUTTON1, MK_XBUTTON2: still held
+                    0x0202 | 0x0205 | 0x0208 | 0x020C if msg.w_param & 0x73 == 0 => {
+                        let _ = ReleaseCapture();
                     }
                     _ => {}
                 }
                 let _ = TranslateMessage(&msg as *const Msg);
                 let _ = DispatchMessageW(&msg as *const Msg);
             }
+            let (mut events, focused) = with_input(self.hwnd, |input| {
+                (std::mem::take(&mut input.events), input.focused)
+            })
+            .unwrap_or_default();
             let mut r = Rect {
                 left: 0,
                 top: 0,
@@ -1463,14 +1414,19 @@ impl PlatformWindow {
             let dpi = dpi_for_hwnd(self.hwnd);
             if dpi != self.dpi {
                 self.dpi = dpi;
+                let _ = with_input(self.hwnd, |input| input.dpi = dpi);
                 events.push(Event::ScaleFactorChanged(
                     (dpi as f64) / (USER_DEFAULT_SCREEN_DPI as f64),
                 ));
             }
-            if self.cursor_grabbed && self.focused {
+            if self.cursor_grabbed && focused {
                 self.clip_cursor_to_centre();
             }
-            if GetClientRect(self.hwnd, &mut r as *mut Rect) != 0 {
+            // A minimized window has no content area; it keeps the size that it had.
+            if GetClientRect(self.hwnd, &mut r as *mut Rect) != 0
+                && r.right > r.left
+                && r.bottom > r.top
+            {
                 let nw = (r.right - r.left).max(1) as u32;
                 let nh = (r.bottom - r.top).max(1) as u32;
                 if nw != self.width || nh != self.height {
@@ -1482,12 +1438,184 @@ impl PlatformWindow {
                     });
                 }
             }
+            if self.redraw_pending {
+                self.redraw_pending = false;
+                events.push(Event::RedrawRequested);
+            }
+            events
         }
-        if self.redraw_pending {
-            self.redraw_pending = false;
-            events.push(Event::RedrawRequested);
+    }
+}
+
+/// Turns a message from the queue into events of its window. What the input method sends goes
+/// straight to `wnd_proc`.
+unsafe fn translate_message(msg: &Msg, input: &mut Input) {
+    unsafe {
+        match msg.message {
+            WM_FERO_CLOSE_REQUESTED => {
+                input.events.push(Event::CloseRequested);
+            }
+            0x0007 | WM_FERO_FOCUSED => {
+                input.focused = true;
+                input.events.push(Event::Focused(true));
+            }
+            0x0008 | WM_FERO_UNFOCUSED => {
+                input.focused = false;
+                input.events.push(Event::Focused(false));
+            }
+            // WM_KEYDOWN, and WM_SYSKEYDOWN for F10 and keys pressed with Alt
+            0x0100 | 0x0104 => input.events.push(Event::KeyboardInput {
+                key: message_key(msg),
+                state: ElementState::Pressed,
+                modifiers: active_modifiers(),
+            }),
+            // WM_KEYUP, WM_SYSKEYUP
+            0x0101 | 0x0105 => input.events.push(Event::KeyboardInput {
+                key: message_key(msg),
+                state: ElementState::Released,
+                modifiers: active_modifiers(),
+            }),
+            0x0102 => {
+                // WM_CHAR carries UTF-16: other planes arrive as two messages
+                let unit = msg.w_param as u32;
+                let high = std::mem::take(&mut input.high_surrogate);
+                let code = match unit {
+                    0xd800..=0xdbff => {
+                        input.high_surrogate = unit;
+                        0
+                    }
+                    0xdc00..=0xdfff if high != 0 => {
+                        0x10000 + ((high - 0xd800) << 10) + (unit - 0xdc00)
+                    }
+                    _ => unit,
+                };
+                if let Some(ch) = char::from_u32(code).filter(|c| !c.is_control()) {
+                    input.events.push(Event::CharInput(ch));
+                }
+            }
+            0x0200 => {
+                // WM_MOUSEMOVE carries physical client pixels; events use logical
+                // coordinates (see `Event::CursorMoved`), like the macOS backend.
+                let scale = (input.dpi as f64) / (USER_DEFAULT_SCREEN_DPI as f64);
+                let x = ((msg.l_param & 0xffff) as i16) as f64 / scale;
+                let y = (((msg.l_param >> 16) & 0xffff) as i16) as f64 / scale;
+                input.events.push(Event::CursorMoved { x, y });
+                if input.cursor_grabbed {
+                    // motion comes from WM_INPUT while grabbed
+                } else if let Some((lx, ly)) = input.last_cursor {
+                    let dx = x - lx;
+                    let dy = y - ly;
+                    if dx != 0.0 || dy != 0.0 {
+                        input.events.push(Event::MouseMotion { dx, dy });
+                    }
+                }
+                if !input.cursor_grabbed {
+                    input.last_cursor = Some((x, y));
+                }
+            }
+            WM_INPUT => {
+                if input.cursor_grabbed {
+                    // RAWINPUT: header (24 bytes) + RAWMOUSE { usFlags u16, pad,
+                    // buttons u32, ulRawButtons u32, lLastX i32, lLastY i32, extra u32 }
+                    let mut buf = [0u8; 64];
+                    let mut size = buf.len() as u32;
+                    let got = GetRawInputData(
+                        msg.l_param as *mut u8,
+                        RID_INPUT,
+                        buf.as_mut_ptr(),
+                        &mut size as *mut u32,
+                        RAW_INPUT_HEADER_SIZE,
+                    );
+                    let rd =
+                        |o: usize| i32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
+                    let is_mouse = rd(0) == 0; // RIM_TYPEMOUSE
+                    let absolute = buf[24] & 1 != 0; // MOUSE_MOVE_ABSOLUTE
+                    if got != 0xffff_ffff && got >= 44 && is_mouse && !absolute {
+                        let dx = rd(36);
+                        let dy = rd(40);
+                        if dx != 0 || dy != 0 {
+                            input.events.push(Event::MouseMotion {
+                                dx: dx as f64,
+                                dy: dy as f64,
+                            });
+                        }
+                    }
+                }
+            }
+            0x0201 => input.events.push(Event::MouseInput {
+                button: MouseButton::Left,
+                state: ElementState::Pressed,
+            }),
+            0x0202 => input.events.push(Event::MouseInput {
+                button: MouseButton::Left,
+                state: ElementState::Released,
+            }),
+            0x0204 => input.events.push(Event::MouseInput {
+                button: MouseButton::Right,
+                state: ElementState::Pressed,
+            }),
+            0x0205 => input.events.push(Event::MouseInput {
+                button: MouseButton::Right,
+                state: ElementState::Released,
+            }),
+            0x0207 => input.events.push(Event::MouseInput {
+                button: MouseButton::Middle,
+                state: ElementState::Pressed,
+            }),
+            0x0208 => input.events.push(Event::MouseInput {
+                button: MouseButton::Middle,
+                state: ElementState::Released,
+            }),
+            0x020A => {
+                let delta = (((msg.w_param >> 16) & 0xffff) as i16) as f64 / 120.0;
+                input.events.push(Event::MouseWheel {
+                    delta_x: 0.0,
+                    delta_y: delta,
+                    unit: ScrollUnit::Line,
+                });
+            }
+            0x020E => {
+                // WM_MOUSEHWHEEL
+                let delta = (((msg.w_param >> 16) & 0xffff) as i16) as f64 / 120.0;
+                input.events.push(Event::MouseWheel {
+                    delta_x: -delta, // the message counts to the right
+                    delta_y: 0.0,
+                    unit: ScrollUnit::Line,
+                });
+            }
+            0x020B | 0x020C => input.events.push(Event::MouseInput {
+                // WM_XBUTTONDOWN, WM_XBUTTONUP: back is 3, forward is 4
+                button: MouseButton::Other(((msg.w_param >> 16) & 0xffff) as u16 + 2),
+                state: if msg.message == 0x020B {
+                    ElementState::Pressed
+                } else {
+                    ElementState::Released
+                },
+            }),
+            0x0233 => {
+                // WM_DROPFILES
+                let hdrop = msg.w_param as *mut u8;
+                let shell32 = LoadLibraryA(b"shell32.dll\0".as_ptr());
+                if !shell32.is_null() {
+                    let qf_p = GetProcAddress(shell32, b"DragQueryFileW\0".as_ptr());
+                    let df_p = GetProcAddress(shell32, b"DragFinish\0".as_ptr());
+                    if !qf_p.is_null() && !df_p.is_null() {
+                        let qf: extern "C" fn(*mut u8, u32, *mut u16, u32) -> u32 = transmute(qf_p);
+                        let df: extern "C" fn(*mut u8) = transmute(df_p);
+                        let count = qf(hdrop, 0xffff_ffff, ptr::null_mut(), 0);
+                        for i in 0..count {
+                            let len = qf(hdrop, i, ptr::null_mut(), 0);
+                            let mut buf = vec![0u16; len as usize + 1];
+                            let _ = qf(hdrop, i, buf.as_mut_ptr(), buf.len() as u32);
+                            let path = String::from_utf16_lossy(&buf[..len as usize]);
+                            input.events.push(Event::DroppedFile(path));
+                        }
+                        df(hdrop);
+                    }
+                }
+            }
+            _ => {}
         }
-        events
     }
 }
 
@@ -1501,12 +1629,34 @@ impl Drop for PlatformWindow {
         // A close request only marks the window closed; the HWND is destroyed here (or in
         // `close`), so dropping the window after `Event::CloseRequested` takes it off screen.
         if !self.hwnd.is_null() {
-            set_min_inner_size_for_hwnd(self.hwnd, None);
-            set_cursor_hidden_for_hwnd(self.hwnd, false);
+            forget_hwnd(self.hwnd);
             unsafe {
                 let _ = DestroyWindow(self.hwnd);
             }
             self.hwnd = ptr::null_mut();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_text_ends_at_the_zero_or_with_the_memory() {
+        assert_eq!(from_utf16_until_zero(&[0x61, 0x62, 0, 0x63]), "ab");
+        assert_eq!(from_utf16_until_zero(&[0x61, 0x62]), "ab");
+        assert_eq!(from_utf16_until_zero(&[]), "");
+    }
+
+    #[cfg(feature = "gamepad")]
+    #[test]
+    fn gamepad_buttons_have_the_common_order() {
+        assert_eq!(xinput_buttons(0x1000), GamepadButton::South.mask());
+        assert_eq!(
+            xinput_buttons(0x0001 | 0x0010),
+            GamepadButton::DPadUp.mask() | GamepadButton::Start.mask()
+        );
+        assert_eq!(xinput_buttons(0xffff).count_ones(), 14);
     }
 }
