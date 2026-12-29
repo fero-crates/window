@@ -17,7 +17,7 @@ use std::{
 };
 
 #[cfg(feature = "gamepad")]
-use crate::event::{GamepadId, GamepadState};
+use crate::event::{GamepadButton, GamepadId, GamepadState};
 use crate::{
     WindowAttributes,
     error::{WindowError, WindowResult},
@@ -51,16 +51,32 @@ pub(crate) fn clipboard_get_text() -> WindowResult<String> {
         ("xclip", &["-selection", "clipboard", "-o"]),
         ("xsel", &["--clipboard", "--output"]),
     ];
+    let mut failure = "no Linux clipboard utility (wl-paste/xclip/xsel) available".to_string();
     for &(cmd, args) in tools.iter() {
         if let Ok(out) = std::task::block_on(Command::new(cmd).args(args).output()) {
             if out.status.success() {
                 return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
             }
+            let said = String::from_utf8_lossy(&out.stderr);
+            if says_empty(&said) {
+                return Ok(String::new());
+            }
+            failure = format!("{cmd}: {}", said.trim());
         }
     }
-    Err(WindowError::Platform(
-        "no Linux clipboard utility (wl-paste/xclip/xsel) available".to_string(),
-    ))
+    Err(WindowError::Platform(failure))
+}
+
+/// The tools report a clipboard without text as an error.
+fn says_empty(message: &str) -> bool {
+    [
+        "Nothing is copied",
+        "No suitable type of content copied",
+        "target STRING not available",
+        "There is no owner for the",
+    ]
+    .iter()
+    .any(|s| message.contains(*s))
 }
 
 pub(crate) fn clipboard_set_text(text: &str) -> WindowResult<()> {
@@ -135,7 +151,8 @@ pub(crate) fn poll_gamepads() -> Vec<GamepadState> {
             }
             let base_ty = ev.ty & 0x7f;
             if base_ty == 1 {
-                if ev.number < 32 {
+                // More buttons than the standard ones would be taken for the directional pad.
+                if ev.number <= 10 {
                     if ev.value != 0 {
                         st.buttons |= 1u32 << (ev.number as u32);
                     } else {
@@ -143,16 +160,7 @@ pub(crate) fn poll_gamepads() -> Vec<GamepadState> {
                     }
                 }
             } else if base_ty == 2 {
-                let f = (ev.value as f32) / 32767.0;
-                match ev.number {
-                    0 => st.left_stick.0 = f,
-                    1 => st.left_stick.1 = f,
-                    2 => st.left_trigger = (f + 1.0) * 0.5,
-                    3 => st.right_stick.0 = f,
-                    4 => st.right_stick.1 = f,
-                    5 => st.right_trigger = (f + 1.0) * 0.5,
-                    _ => {}
-                }
+                apply_js_axis(&mut st, ev.number, ev.value);
             }
         }
         unsafe {
@@ -161,6 +169,32 @@ pub(crate) fn poll_gamepads() -> Vec<GamepadState> {
         out.push(st);
     }
     out
+}
+
+/// One axis of a joystick, as the `xpad` driver and most others number them. Its sticks count
+/// down, [`GamepadState`] counts up; its buttons already have the order of [`GamepadButton`].
+#[cfg(feature = "gamepad")]
+fn apply_js_axis(st: &mut GamepadState, number: u8, value: i16) {
+    let f = ((value as f32) / 32767.0).max(-1.0);
+    let mut dpad = |negative: GamepadButton, positive: GamepadButton| {
+        st.buttons &= !(negative.mask() | positive.mask());
+        if f < -0.5 {
+            st.buttons |= negative.mask();
+        } else if f > 0.5 {
+            st.buttons |= positive.mask();
+        }
+    };
+    match number {
+        0 => st.left_stick.0 = f,
+        1 => st.left_stick.1 = -f,
+        2 => st.left_trigger = (f + 1.0) * 0.5,
+        3 => st.right_stick.0 = f,
+        4 => st.right_stick.1 = -f,
+        5 => st.right_trigger = (f + 1.0) * 0.5,
+        6 => dpad(GamepadButton::DPadLeft, GamepadButton::DPadRight),
+        7 => dpad(GamepadButton::DPadUp, GamepadButton::DPadDown),
+        _ => {}
+    }
 }
 
 type FnXStoreName = extern "C" fn(*mut u8, u64, *const u8) -> i32;
@@ -1742,6 +1776,37 @@ type FnXLookupString = extern "C" fn(*mut u8, *mut u8, i32, *mut u64, *mut u8) -
 type FnXutf8LookupString = extern "C" fn(*mut u8, *mut u8, *mut u8, i32, *mut u64, *mut i32) -> i32;
 type FnXFilterEvent = extern "C" fn(*mut u8, u64) -> i32;
 type FnXic = extern "C" fn(*mut u8);
+type FnXMapWindow = extern "C" fn(*mut u8, u64) -> i32;
+type FnXSendEvent = extern "C" fn(*mut u8, u64, i32, isize, *mut u8) -> i32;
+type FnXChangeProperty = extern "C" fn(*mut u8, u64, u64, u64, i32, i32, *const u8, i32) -> i32;
+
+/// `XSizeHints`
+#[repr(C)]
+#[derive(Default)]
+struct XSizeHints {
+    flags: u64,
+    unused: [i32; 4],
+    min_width: i32,
+    min_height: i32,
+    max_width: i32,
+    max_height: i32,
+    /// Steps, aspect ratios, base size and gravity.
+    rest: [i32; 9],
+}
+
+/// The smallest and the largest size that the user may give to the window; 0 is no limit.
+fn size_limits(attrs: &WindowAttributes) -> ((u32, u32), (u32, u32)) {
+    if attrs.resizable {
+        (attrs.min_inner_size.unwrap_or((0, 0)), (0, 0))
+    } else {
+        ((attrs.width, attrs.height), (attrs.width, attrs.height))
+    }
+}
+
+/// Text for a C function, which reads to the first NUL.
+fn c_text(text: &str) -> CString {
+    CString::new(text.replace('\0', "")).unwrap_or_else(|_| CString::new("").unwrap())
+}
 
 #[repr(C)]
 struct XPoint {
@@ -1891,6 +1956,27 @@ impl X11Input {
     }
 }
 
+/// An `XEvent` with an `XClientMessageEvent` for the window manager.
+fn client_message(window: u64, kind: u64, data: [u64; 5]) -> [u64; 24] {
+    let mut event = [0u64; 24];
+    event[0] = 33; // ClientMessage
+    event[4] = window;
+    event[5] = kind;
+    event[6] = 32; // the data is in units of 32 bits, though each has 64
+    event[7..12].copy_from_slice(&data);
+    event
+}
+
+/// What it takes to show and hide a window and to talk to the window manager.
+struct X11Manage {
+    root: u64,
+    /// `_NET_WM_STATE` and `_NET_WM_STATE_FULLSCREEN`
+    fullscreen_atoms: (u64, u64),
+    map_window: FnXMapWindow,
+    unmap_window: Option<FnXMapWindow>,
+    send_event: Option<FnXSendEvent>,
+}
+
 enum LinuxBackend {
     X11 {
         lib: *mut u8,
@@ -1898,6 +1984,7 @@ enum LinuxBackend {
         display: *mut u8,
         window: u64,
         wm_delete_window: u64,
+        manage: Box<X11Manage>,
         store_name: FnXStoreName,
         flush: FnXFlush,
         pending: FnXPending,
@@ -2149,10 +2236,14 @@ unsafe fn try_open_wayland(attrs: &WindowAttributes) -> Option<LinuxBackend> {
                     ]);
                     let _ = add_listener(xdg_toplevel, TL_LISTENER.0.as_ptr(), state as *mut u8);
 
-                    let ctitle = CString::new(attrs.title.as_str())
-                        .unwrap_or_else(|_| CString::new("Fero").unwrap());
+                    let ctitle = c_text(&attrs.title);
                     let mut t_args: [u64; 1] = [ctitle.as_ptr() as usize as u64];
                     marshal_array(xdg_toplevel, 2, t_args.as_mut_ptr()); // set_title
+                    let (min, max) = size_limits(attrs);
+                    let mut max_args: [u64; 2] = [max.0 as u64, max.1 as u64];
+                    marshal_array(xdg_toplevel, 7, max_args.as_mut_ptr()); // set_max_size
+                    let mut min_args: [u64; 2] = [min.0 as u64, min.1 as u64];
+                    marshal_array(xdg_toplevel, 8, min_args.as_mut_ptr()); // set_min_size
                 }
                 // wl_surface::commit (opcode 6) so compositor sends initial configure
                 marshal_array(surface, 6, ptr::null_mut());
@@ -2328,6 +2419,10 @@ impl PlatformWindow {
             let close_p = dlsym(lib, b"XCloseDisplay\0".as_ptr());
             let intern_p = dlsym(lib, b"XInternAtom\0".as_ptr());
             let wm_proto_p = dlsym(lib, b"XSetWMProtocols\0".as_ptr());
+            let unmap_p = dlsym(lib, b"XUnmapWindow\0".as_ptr());
+            let send_p = dlsym(lib, b"XSendEvent\0".as_ptr());
+            let hints_p = dlsym(lib, b"XSetWMNormalHints\0".as_ptr());
+            let property_p = dlsym(lib, b"XChangeProperty\0".as_ptr());
 
             if open_p.is_null()
                 || def_scr_p.is_null()
@@ -2367,7 +2462,17 @@ impl PlatformWindow {
             ) -> u64 = transmute(create_p);
             let store_name: FnXStoreName = transmute(store_p);
             let select_input: extern "C" fn(*mut u8, u64, isize) -> i32 = transmute(sel_p);
-            let map_window: extern "C" fn(*mut u8, u64) -> i32 = transmute(map_p);
+            let map_window: FnXMapWindow = transmute(map_p);
+            let unmap_window: Option<FnXMapWindow> = if unmap_p.is_null() {
+                None
+            } else {
+                Some(transmute(unmap_p))
+            };
+            let send_event: Option<FnXSendEvent> = if send_p.is_null() {
+                None
+            } else {
+                Some(transmute(send_p))
+            };
             let flush: FnXFlush = transmute(flush_p);
             let pending: FnXPending = transmute(pend_p);
             let next_event: FnXNextEvent = transmute(next_p);
@@ -2456,12 +2561,51 @@ impl PlatformWindow {
             let screen = default_screen(display);
             let root = root_window(display, screen);
             let window = create_simple(display, root, 100, 100, attrs.width, attrs.height, 0, 0, 0);
-            let ctitle =
-                CString::new(attrs.title.as_str()).unwrap_or_else(|_| CString::new("").unwrap());
+            let ctitle = c_text(&attrs.title);
             store_name(display, window, ctitle.as_ptr());
+
+            let (min, max) = size_limits(attrs);
+            if !hints_p.is_null() && (min != (0, 0) || max != (0, 0)) {
+                let set_hints: extern "C" fn(*mut u8, u64, *mut XSizeHints) = transmute(hints_p);
+                let mut hints = XSizeHints {
+                    // PMinSize, PMaxSize
+                    flags: (1 << 4) | if max != (0, 0) { 1 << 5 } else { 0 },
+                    min_width: min.0 as i32,
+                    min_height: min.1 as i32,
+                    max_width: max.0 as i32,
+                    max_height: max.1 as i32,
+                    ..XSizeHints::default()
+                };
+                set_hints(display, window, &mut hints as *mut XSizeHints);
+            }
 
             // Register WM_DELETE_WINDOW protocol so window-manager close emits CloseRequested.
             let mut wm_delete_window = 0u64;
+            let mut fullscreen_atoms = (0u64, 0u64);
+            if !intern_p.is_null() {
+                let intern_atom: extern "C" fn(*mut u8, *const u8, i32) -> u64 =
+                    transmute(intern_p);
+                fullscreen_atoms = (
+                    intern_atom(display, b"_NET_WM_STATE\0".as_ptr(), 0),
+                    intern_atom(display, b"_NET_WM_STATE_FULLSCREEN\0".as_ptr(), 0),
+                );
+                if !attrs.decorated && !property_p.is_null() {
+                    let change: FnXChangeProperty = transmute(property_p);
+                    let atom = intern_atom(display, b"_MOTIF_WM_HINTS\0".as_ptr(), 0);
+                    // MWM_HINTS_DECORATIONS, and none of them
+                    let hints: [u64; 5] = [2, 0, 0, 0, 0];
+                    let _ = change(
+                        display,
+                        window,
+                        atom,
+                        atom,
+                        32,
+                        0, // PropModeReplace
+                        hints.as_ptr() as *const u8,
+                        5,
+                    );
+                }
+            }
             if !intern_p.is_null() && !wm_proto_p.is_null() {
                 let intern_atom: extern "C" fn(*mut u8, *const u8, i32) -> u64 =
                     transmute(intern_p);
@@ -2499,6 +2643,13 @@ impl PlatformWindow {
                     display,
                     window,
                     wm_delete_window,
+                    manage: Box::new(X11Manage {
+                        root,
+                        fullscreen_atoms,
+                        map_window,
+                        unmap_window,
+                        send_event,
+                    }),
                     store_name,
                     flush,
                     pending,
@@ -2551,7 +2702,7 @@ impl PlatformWindow {
     }
 
     pub(crate) fn set_title(&mut self, title: &str) {
-        let ctitle = CString::new(title).unwrap_or_else(|_| CString::new("").unwrap());
+        let ctitle = c_text(title);
         match &self.backend {
             LinuxBackend::X11 {
                 display,
@@ -2600,6 +2751,11 @@ impl PlatformWindow {
     }
 
     pub(crate) fn set_cursor_visible(&mut self, visible: bool) {
+        // The X server counts how often the cursor was hidden, and ends the program that shows it
+        // more often.
+        if self.cursor_visible == visible {
+            return;
+        }
         self.cursor_visible = visible;
         match &self.backend {
             LinuxBackend::Wayland {
@@ -2749,10 +2905,52 @@ impl PlatformWindow {
         }
     }
 
-    pub(crate) fn set_visible(&mut self, _visible: bool) {}
+    pub(crate) fn set_visible(&mut self, visible: bool) {
+        // Wayland has no such request: a window is there as long as it has a picture.
+        if let LinuxBackend::X11 {
+            display,
+            window,
+            manage,
+            flush,
+            ..
+        } = &self.backend
+        {
+            if visible {
+                let _ = (manage.map_window)(*display, *window);
+                self.redraw_pending = true;
+            } else if let Some(unmap) = manage.unmap_window {
+                let _ = unmap(*display, *window);
+            }
+            flush(*display);
+        }
+    }
 
     pub(crate) fn set_fullscreen(&mut self, fullscreen: bool) {
         self.fullscreen = fullscreen;
+        if let LinuxBackend::X11 {
+            display,
+            window,
+            manage,
+            flush,
+            ..
+        } = &self.backend
+        {
+            // A request to the window manager; without one, nothing happens.
+            let (state, full) = manage.fullscreen_atoms;
+            if let (Some(send), true) = (manage.send_event, state != 0 && full != 0) {
+                let mut event = client_message(*window, state, [fullscreen as u64, full, 0, 1, 0]);
+                // SubstructureNotifyMask | SubstructureRedirectMask
+                let mask = (1isize << 19) | (1 << 20);
+                let _ = send(
+                    *display,
+                    manage.root,
+                    0,
+                    mask,
+                    event.as_mut_ptr() as *mut u8,
+                );
+                flush(*display);
+            }
+        }
         if let LinuxBackend::Wayland {
             display,
             xdg_toplevel,
@@ -2862,8 +3060,13 @@ impl PlatformWindow {
                         (st.prepare_read, st.read_events, st.cancel_read)
                     {
                         if st.display_fd >= 0 {
+                            // Dispatching fails for good when the compositor has gone.
                             while prepare(*display) != 0 {
-                                let _ = dispatch_pending(*display);
+                                if dispatch_pending(*display) < 0 {
+                                    self.closed = true;
+                                    events.push(Event::CloseRequested);
+                                    return events;
+                                }
                             }
                             let _ = flush(*display);
                             let mut pfd = PollFd {
@@ -2871,14 +3074,16 @@ impl PlatformWindow {
                                 events: 1, // POLLIN
                                 revents: 0,
                             };
-                            if poll(&mut pfd as *mut PollFd, 1, 0) > 0 && (pfd.revents & 1) != 0 {
+                            // POLLIN | POLLERR | POLLHUP: reading also notices a lost connection.
+                            if poll(&mut pfd as *mut PollFd, 1, 0) > 0 && (pfd.revents & 0x19) != 0
+                            {
                                 let _ = read(*display);
                             } else {
                                 cancel(*display);
                             }
                         }
                     }
-                    let _ = dispatch_pending(*display);
+                    let lost = dispatch_pending(*display) < 0;
                     let _ = flush(*display);
                     wl_repeat(st);
                     for ev in st.events.drain(..) {
@@ -2897,9 +3102,12 @@ impl PlatformWindow {
                             });
                         }
                     }
-                    if st.close_requested {
-                        st.close_requested = false;
+                    if lost {
+                        // Nothing can come any more.
                         self.closed = true;
+                    }
+                    if st.close_requested || lost {
+                        st.close_requested = false;
                         events.push(Event::CloseRequested);
                     }
                 }
@@ -2992,8 +3200,8 @@ impl PlatformWindow {
                                     let (delta_x, delta_y) = match btn {
                                         4 => (0.0, 1.0),
                                         5 => (0.0, -1.0),
-                                        6 => (-1.0, 0.0),
-                                        _ => (1.0, 0.0),
+                                        6 => (1.0, 0.0),
+                                        _ => (-1.0, 0.0),
                                     };
                                     events.push(Event::MouseWheel {
                                         delta_x,
@@ -3071,7 +3279,6 @@ impl PlatformWindow {
                                 xev[63],
                             ]);
                             if *wm_delete_window != 0 && atom == *wm_delete_window {
-                                self.closed = true;
                                 events.push(Event::CloseRequested);
                             }
                         }
@@ -3199,6 +3406,46 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn an_empty_clipboard_is_no_failure() {
+        assert!(says_empty("Nothing is copied\n"));
+        assert!(says_empty("Error: target STRING not available\n"));
+        assert!(!says_empty("Error: Can't open display: (null)\n"));
+    }
+
+    #[cfg(feature = "gamepad")]
+    #[test]
+    fn joystick_axes() {
+        let mut st = GamepadState {
+            id: GamepadId(0),
+            name: String::new(),
+            left_stick: (0.0, 0.0),
+            right_stick: (0.0, 0.0),
+            left_trigger: 0.0,
+            right_trigger: 0.0,
+            buttons: 0,
+        };
+        apply_js_axis(&mut st, 1, -32767);
+        assert_eq!(st.left_stick, (0.0, 1.0), "up is positive");
+        apply_js_axis(&mut st, 7, -32767);
+        apply_js_axis(&mut st, 6, 32767);
+        assert!(st.is_pressed(GamepadButton::DPadUp) && st.is_pressed(GamepadButton::DPadRight));
+        apply_js_axis(&mut st, 7, 0);
+        assert_eq!(st.buttons, GamepadButton::DPadRight.mask());
+    }
+
+    #[test]
+    fn a_message_for_the_window_manager() {
+        assert_eq!(std::mem::size_of::<XSizeHints>(), 80);
+        let event = client_message(7, 8, [1, 9, 0, 1, 0]);
+        let bytes: Vec<u8> = event.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        assert_eq!(bytes[0..4], 33i32.to_ne_bytes());
+        assert_eq!(bytes[32..40], 7u64.to_ne_bytes());
+        assert_eq!(bytes[40..48], 8u64.to_ne_bytes());
+        assert_eq!(bytes[48..52], 32i32.to_ne_bytes());
+        assert_eq!(bytes[56..72], [1u64.to_ne_bytes(), 9u64.to_ne_bytes()].concat()[..]);
     }
 
     /// Feeds the keyboard listeners as a compositor does, with the layout it has sent.
@@ -3360,6 +3607,94 @@ mod tests {
         keys.await.unwrap();
         eprintln!("{events:?}");
         assert_eq!(typed(&events), "nihao ");
+    }
+
+    #[test]
+    fn x11_hidden_windows_and_cursors_can_be_shown() {
+        let attrs = WindowAttributes::default().with_visible(false);
+        let Ok(mut win) = PlatformWindow::new(&attrs) else {
+            return;
+        };
+        let LinuxBackend::X11 {
+            lib,
+            display,
+            window,
+            ..
+        } = &win.backend
+        else {
+            return;
+        };
+        let (lib, display, window) = (*lib, *display, *window);
+        // XGetWindowAttributes answers after everything before it was done; an error on the way
+        // ends the program. 0 is unmapped, 2 is viewable.
+        let map_state = || unsafe {
+            let f: extern "C" fn(*mut u8, u64, *mut u8) -> i32 =
+                transmute(dlsym(lib, b"XGetWindowAttributes\0".as_ptr()));
+            let mut attributes = [0u32; 40];
+            assert_ne!(f(display, window, attributes.as_mut_ptr() as *mut u8), 0);
+            attributes[23]
+        };
+        assert_eq!(map_state(), 0);
+        win.set_cursor_visible(true);
+        win.set_cursor_visible(true);
+        win.set_fullscreen(true);
+        win.set_fullscreen(false);
+        assert_eq!(map_state(), 0);
+        win.set_visible(true);
+        for _ in 0..100 {
+            if map_state() == 2 {
+                break;
+            }
+            let _ = win.poll_events();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(map_state(), 2);
+        win.set_visible(false);
+        assert_eq!(map_state(), 0);
+    }
+
+    /// Sends what the window manager sends for a click on the close button.
+    #[test]
+    fn x11_close_requests_can_be_refused() {
+        let Ok(mut win) = crate::Window::new(WindowAttributes::default().with_visible(false))
+        else {
+            return;
+        };
+        let LinuxBackend::X11 {
+            lib,
+            display,
+            window,
+            wm_delete_window,
+            manage,
+            flush,
+            ..
+        } = &win.inner.backend
+        else {
+            return;
+        };
+        let (display, window, delete, flush) = (*display, *window, *wm_delete_window, *flush);
+        let send = manage.send_event.unwrap();
+        let protocols = unsafe {
+            let intern: extern "C" fn(*mut u8, *const u8, i32) -> u64 =
+                transmute(dlsym(*lib, b"XInternAtom\0".as_ptr()));
+            intern(display, b"WM_PROTOCOLS\0".as_ptr(), 0)
+        };
+        for _ in 0..2 {
+            let mut event = client_message(window, protocols, [delete, 0, 0, 0, 0]);
+            let _ = send(display, window, 0, 0, event.as_mut_ptr() as *mut u8);
+            flush(display);
+            let mut requests = 0;
+            // Ends once nothing is left to report.
+            while let Some(event) = win.wait_event() {
+                requests += (event == Event::CloseRequested) as u32;
+            }
+            assert_eq!(requests, 1);
+            assert!(win.is_closed());
+            win.cancel_close();
+            assert!(!win.is_closed());
+        }
+        win.close();
+        assert!(win.is_closed());
     }
 
     /// Sends real key presses and wheel steps through the XTest extension, if it is installed.
