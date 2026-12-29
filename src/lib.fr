@@ -47,6 +47,9 @@ use sys::PlatformWindow;
 
 /// Access to the OS system clipboard.
 ///
+/// On Linux this runs `wl-copy` and `wl-paste` (package `wl-clipboard`), `xclip` or `xsel`; one of
+/// them has to be installed.
+///
 /// # Examples
 ///
 /// ```fero,no_run
@@ -68,6 +71,8 @@ impl Clipboard {
     }
 
     /// Writes plain UTF-8 `text` to the OS system clipboard.
+    ///
+    /// On Windows the clipboard keeps text up to the first NUL.
     pub fn set_text(text: &str) -> WindowResult<()> {
         sys::clipboard_set_text(text)
     }
@@ -119,9 +124,11 @@ pub struct WindowAttributes {
     pub min_inner_size: Option<(u32, u32)>,
     /// Whether the user can resize the window.
     pub resizable: bool,
-    /// Whether the window is shown immediately upon creation.
+    /// Whether the window is shown immediately upon creation. On Wayland a window shows up with
+    /// its first frame.
     pub visible: bool,
-    /// Whether the window has standard OS title bar and border decorations.
+    /// Whether the window has standard OS title bar and border decorations. On Wayland the
+    /// desktop decides.
     pub decorated: bool,
     /// Optional DOM `<canvas>` element ID to attach to on Web (`js-wasm32`) instead of creating
     /// a new canvas element.
@@ -222,18 +229,52 @@ pub struct WindowSize {
     pub scale_factor: f64,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+/// Waits a little. In the browser this also lets the listeners run, which bring the events.
 fn wait_sleep() {
     std::thread::sleep(std::time::Duration::from_millis(4));
 }
 
-#[cfg(target_arch = "wasm32")]
-fn wait_sleep() {}
+/// Keys that are down, to let them go when the window loses the keyboard: the system sends their
+/// release to the next window.
+#[derive(Default)]
+struct HeldKeys(Vec<KeyCode>);
+
+impl HeldKeys {
+    /// Follows `events` and puts the missing releases in front of `Focused(false)`.
+    fn follow(&mut self, events: Vec<Event>) -> Vec<Event> {
+        let mut out = Vec::with_capacity(events.len());
+        for event in events {
+            match &event {
+                Event::KeyboardInput { key, state, .. } => {
+                    self.0.retain(|k| k != key);
+                    if *state == ElementState::Pressed {
+                        self.0.push(*key);
+                    }
+                }
+                Event::Focused(false) => {
+                    for key in std::mem::take(&mut self.0) {
+                        out.push(Event::KeyboardInput {
+                            key,
+                            state: ElementState::Released,
+                            modifiers: Modifiers::default(),
+                        });
+                    }
+                }
+                _ => {}
+            }
+            out.push(event);
+        }
+        out
+    }
+}
 
 /// An OS-native graphical window with an integrated event pump and raw graphics handle.
 pub struct Window {
     inner: PlatformWindow,
     pending: VecDeque<Event>,
+    held: HeldKeys,
+    /// The user wants to close the window, and the program has not said that it stays.
+    close_requested: bool,
 }
 
 impl Window {
@@ -243,7 +284,16 @@ impl Window {
         Ok(Window {
             inner,
             pending: VecDeque::new(),
+            held: HeldKeys::default(),
+            close_requested: false,
         })
+    }
+
+    fn arrived(&mut self, events: Vec<Event>) -> Vec<Event> {
+        if events.contains(&Event::CloseRequested) {
+            self.close_requested = true;
+        }
+        self.held.follow(events)
     }
 
     /// Polls all currently queued OS events without blocking.
@@ -252,7 +302,8 @@ impl Window {
         while let Some(ev) = self.pending.pop_front() {
             out.push(ev);
         }
-        out.extend(self.inner.poll_events());
+        let batch = self.inner.poll_events();
+        out.extend(self.arrived(batch));
         out
     }
 
@@ -295,21 +346,28 @@ impl Window {
             out.push(ev);
         }
         let batch = sys::with_live_resize_hook(&mut on_live_resize, || self.inner.poll_events());
-        out.extend(batch);
+        out.extend(self.arrived(batch));
         out
     }
 
     /// Waits for and returns the next [`Event`], or `None` once the window has closed.
+    ///
+    /// After [`Event::CloseRequested`] the window counts as closed, unless the program calls
+    /// [`Window::cancel_close`].
+    ///
+    /// In the browser this lets the page go on while it waits, so the exported function that calls
+    /// it has to be marked `#[wasm_export(promise)]`.
     pub fn wait_event(&mut self) -> Option<Event> {
         loop {
             if let Some(ev) = self.pending.pop_front() {
                 return Some(ev);
             }
-            if self.inner.is_closed() {
+            if self.is_closed() {
                 return None;
             }
             let batch = self.inner.poll_events();
             if !batch.is_empty() {
+                let batch = self.arrived(batch);
                 self.pending.extend(batch);
                 if let Some(ev) = self.pending.pop_front() {
                     return Some(ev);
@@ -330,6 +388,8 @@ impl Window {
     }
 
     /// Shows (`true`) or hides (`false`) the window.
+    ///
+    /// On Wayland this does nothing: a window is on the screen from its first frame on.
     pub fn set_visible(&mut self, visible: bool) {
         self.inner.set_visible(visible);
     }
@@ -405,13 +465,81 @@ impl Window {
         GamepadState::connected()
     }
 
-    /// Returns `true` if the window has been closed.
+    /// Returns `true` if the window has been closed, or the user has asked for it and the program
+    /// did not call [`Window::cancel_close`].
     pub fn is_closed(&self) -> bool {
-        self.inner.is_closed()
+        self.close_requested || self.inner.is_closed()
+    }
+
+    /// Keeps the window open after [`Event::CloseRequested`], for example to ask whether changes
+    /// are to be saved. The next click on the close button sends the event again.
+    ///
+    /// Without this call [`Window::is_closed`] returns `true` after the event and
+    /// [`Window::wait_event`] returns `None`. The window goes off the screen when it is dropped
+    /// or by [`Window::close`].
+    ///
+    /// # Examples
+    ///
+    /// ```fero,no_run
+    /// use window::{Event, Window, WindowAttributes};
+    ///
+    /// fn main() -> window::WindowResult<()> {
+    ///     let mut unsaved = true;
+    ///     let mut win = Window::new(WindowAttributes::default())?;
+    ///     while let Some(event) = win.wait_event() {
+    ///         if matches!(event, Event::CloseRequested) && unsaved {
+    ///             win.cancel_close();
+    ///             win.set_title("Not saved! Close again to discard.");
+    ///             unsaved = false;
+    ///         }
+    ///     }
+    ///     Ok(())
+    /// }
+    /// ```
+    pub fn cancel_close(&mut self) {
+        self.close_requested = false;
     }
 
     /// Programmatically closes the window.
     pub fn close(&mut self) {
         self.inner.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(key: KeyCode, state: ElementState) -> Event {
+        Event::KeyboardInput {
+            key,
+            state,
+            modifiers: Modifiers::default(),
+        }
+    }
+
+    #[test]
+    fn keys_are_let_go_with_the_focus() {
+        let (down, up) = (ElementState::Pressed, ElementState::Released);
+        let mut held = HeldKeys::default();
+        let first = vec![
+            key(KeyCode::KeyW, down),
+            key(KeyCode::KeyA, down),
+            key(KeyCode::KeyW, down), // repeats
+            key(KeyCode::KeyA, up),
+        ];
+        assert_eq!(held.follow(first.clone()), first);
+        assert_eq!(
+            held.follow(vec![Event::Focused(false), Event::Focused(true)]),
+            vec![
+                key(KeyCode::KeyW, up),
+                Event::Focused(false),
+                Event::Focused(true)
+            ]
+        );
+        assert_eq!(
+            held.follow(vec![Event::Focused(false)]),
+            vec![Event::Focused(false)]
+        );
     }
 }

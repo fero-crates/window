@@ -301,11 +301,13 @@ pub enum Event {
         /// New height in physical pixels.
         height: u32,
     },
-    /// The user requested to close the window.
+    /// The user requested to close the window. It counts as closed from now on, unless the
+    /// program calls [`crate::Window::cancel_close`].
     CloseRequested,
     /// The window content should be redrawn.
     RedrawRequested,
-    /// The window gained (`true`) or lost (`false`) keyboard focus.
+    /// The window gained (`true`) or lost (`false`) keyboard focus. When it is lost, a release of
+    /// each key that is still down comes first.
     Focused(bool),
     /// The display HiDPI scale factor changed.
     ScaleFactorChanged(f64),
@@ -333,7 +335,8 @@ pub enum Event {
     /// The scroll wheel or trackpad scrolled by `(delta_x, delta_y)`.
     ///
     /// When `unit` is [`ScrollUnit::Line`], deltas are in discrete wheel lines/notches
-    /// (positive `delta_y` scrolls up). When `unit` is [`ScrollUnit::Pixel`], deltas are in
+    /// (positive `delta_y` scrolls up, positive `delta_x` to the left: the content moves down and
+    /// to the right). When `unit` is [`ScrollUnit::Pixel`], deltas are in
     /// continuous logical points/pixels from a trackpad or precision scrolling device.
     MouseWheel {
         /// Horizontal scroll delta.
@@ -374,6 +377,8 @@ pub enum Event {
     /// Input Method Editor (IME) composition or commit event.
     Ime(ImeEvent),
     /// Gamepad connection, disconnection, button, or axis event.
+    ///
+    /// No backend sends it yet: read [`GamepadState::connected`] in each frame.
     Gamepad(GamepadEvent),
 }
 
@@ -431,6 +436,32 @@ pub enum GamepadButton {
     Other(u16),
 }
 
+impl GamepadButton {
+    /// The bit of this button in [`GamepadState::buttons`]: `South` is `1 << 0`, `DPadRight` is
+    /// `1 << 14`. Zero for [`GamepadButton::Other`].
+    pub const fn mask(self) -> u32 {
+        let index = match self {
+            GamepadButton::South => 0,
+            GamepadButton::East => 1,
+            GamepadButton::West => 2,
+            GamepadButton::North => 3,
+            GamepadButton::LeftBumper => 4,
+            GamepadButton::RightBumper => 5,
+            GamepadButton::Back => 6,
+            GamepadButton::Start => 7,
+            GamepadButton::Guide => 8,
+            GamepadButton::LeftThumb => 9,
+            GamepadButton::RightThumb => 10,
+            GamepadButton::DPadUp => 11,
+            GamepadButton::DPadDown => 12,
+            GamepadButton::DPadLeft => 13,
+            GamepadButton::DPadRight => 14,
+            GamepadButton::Other(_) => return 0,
+        };
+        1 << index
+    }
+}
+
 /// Standard gamepad analog axis.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum GamepadAxis {
@@ -484,16 +515,36 @@ pub struct GamepadState {
     pub id: GamepadId,
     /// Human-readable controller name.
     pub name: String,
-    /// Left analog stick `(x, y)` in `-1.0..=1.0`.
+    /// Left analog stick `(x, y)` in `-1.0..=1.0`; up and right are positive.
     pub left_stick: (f32, f32),
-    /// Right analog stick `(x, y)` in `-1.0..=1.0`.
+    /// Right analog stick `(x, y)` in `-1.0..=1.0`; up and right are positive.
     pub right_stick: (f32, f32),
     /// Left trigger value in `0.0..=1.0`.
     pub left_trigger: f32,
     /// Right trigger value in `0.0..=1.0`.
     pub right_trigger: f32,
-    /// Bitmask of currently pressed standard buttons (`1 << idx`).
+    /// The buttons that are down, one bit for each: see [`GamepadButton::mask`] and
+    /// [`GamepadState::is_pressed`]. It is the same on all systems.
     pub buttons: u32,
+}
+
+impl GamepadState {
+    /// Whether `button` is down.
+    ///
+    /// # Examples
+    ///
+    /// ```fero
+    /// use window::{GamepadButton, GamepadState};
+    ///
+    /// for pad in GamepadState::connected() {
+    ///     if pad.is_pressed(GamepadButton::South) {
+    ///         println!("jump");
+    ///     }
+    /// }
+    /// ```
+    pub fn is_pressed(&self, button: GamepadButton) -> bool {
+        self.buttons & button.mask() != 0
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
