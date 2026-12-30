@@ -1047,6 +1047,10 @@ impl PlatformWindow {
         (self.dpi as f64) / (USER_DEFAULT_SCREEN_DPI as f64)
     }
 
+    pub(crate) fn safe_area_insets(&self) -> crate::SafeAreaInsets {
+        crate::SafeAreaInsets::ZERO
+    }
+
     pub(crate) fn request_redraw(&mut self) {
         self.redraw_pending = true;
     }

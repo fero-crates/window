@@ -760,6 +760,10 @@ impl PlatformWindow {
         self.scale_factor
     }
 
+    pub(crate) fn safe_area_insets(&self) -> crate::SafeAreaInsets {
+        crate::SafeAreaInsets::ZERO
+    }
+
     pub(crate) fn request_redraw(&mut self) {
         self.redraw_pending = true;
     }

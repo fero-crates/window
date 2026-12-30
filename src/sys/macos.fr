@@ -5,7 +5,7 @@ use std::{mem::transmute, ptr, sync::Mutex};
 #[cfg(feature = "gamepad")]
 use crate::event::{GamepadButton, GamepadId, GamepadState};
 use crate::{
-    WindowAttributes,
+    SafeAreaInsets, WindowAttributes,
     error::{WindowError, WindowResult},
     event::{
         CursorIcon, ElementState, Event, GesturePhase, ImeEvent, KeyCode, Modifiers, MouseButton,
@@ -79,8 +79,31 @@ fn msg_send_rect() -> *const u8 {
 const NS_NOT_FOUND: usize = isize::MAX as usize;
 /// `NSUTF8StringEncoding`.
 const NS_UTF8: usize = 4;
+/// `NSWindowStyleMaskTitled`.
+const NS_TITLED: usize = 1 << 0;
 /// `NSWindowStyleMaskFullScreen`.
 const NS_FULL_SCREEN: usize = 1 << 14;
+/// `NSApplicationPresentationHideDock`.
+const NS_PRES_HIDE_DOCK: usize = 1 << 1;
+/// `NSApplicationPresentationHideMenuBar`.
+const NS_PRES_HIDE_MENU_BAR: usize = 1 << 3;
+
+/// Valid 1x1 fully transparent RGBA PNG used to build an invisible `NSCursor` scoped strictly
+/// to the content view's cursor rect (keeping native cursors intact on window titlebars/borders).
+const TRANSPARENT_1X1_PNG: [u8; 68] = [
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60, 0x00, 0x02, 0x00,
+    0x00, 0x05, 0x00, 0x01, 0x7a, 0x5e, 0xab, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44,
+    0xae, 0x42, 0x60, 0x82,
+];
+
+/// Cached invisible `NSCursor` (created once on demand and retained for process lifetime).
+static INVISIBLE_CURSOR: Mutex<usize> = Mutex::new(0);
+
+/// Saved `NSApplication.presentationOptions` captured before the first window enters borderless
+/// fullscreen, and restored once the last borderless-fullscreen window exits or closes.
+static SAVED_PRESENTATION: Mutex<Option<usize>> = Mutex::new(None);
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -101,6 +124,12 @@ struct Shared {
     command: bool,
     /// Where the text cursor is: x, y, width, height.
     cursor_area: (f64, f64, f64, f64),
+    /// Whether the OS cursor is visible inside this window's content view.
+    cursor_visible: bool,
+    /// Active OS cursor icon inside this window's content view.
+    cursor_icon: CursorIcon,
+    /// Whether this window is currently in borderless fullscreen mode.
+    borderless_fullscreen: bool,
 }
 
 /// The open windows. AppKit has one queue of events for all of them, so a window that takes them
@@ -324,6 +353,127 @@ extern "C" fn view_first_rect_for_char_range(
     }
 }
 
+/// Returns true if any window other than `except` is currently in borderless fullscreen.
+fn any_other_borderless_fullscreen(except: ObjcId) -> bool {
+    let all = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    all.iter()
+        .any(|w| w.window != except as usize && w.borderless_fullscreen)
+}
+
+/// Enters the app-wide borderless presentation mode (hiding Dock and Menu Bar), saving the
+/// previous `presentationOptions` only when transitioning from 0 to 1 borderless-fullscreen window.
+unsafe fn acquire_borderless_presentation(app: ObjcId, window: ObjcId) {
+    let _ = with_window(window, |w| w.borderless_fullscreen = true);
+    let mut saved = SAVED_PRESENTATION.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        if saved.is_none() {
+            *saved = Some(msg0_usize(app, sel(b"presentationOptions\0")));
+        }
+        msg1_void_usize(
+            app,
+            sel(b"setPresentationOptions:\0"),
+            NS_PRES_HIDE_DOCK | NS_PRES_HIDE_MENU_BAR,
+        );
+    }
+}
+
+/// Releases the app-wide borderless presentation mode for `window`, restoring the saved
+/// `presentationOptions` once no borderless-fullscreen window remains.
+unsafe fn release_borderless_presentation(app: ObjcId, window: ObjcId) {
+    let _ = with_window(window, |w| w.borderless_fullscreen = false);
+    if any_other_borderless_fullscreen(window) {
+        return;
+    }
+    let prev = SAVED_PRESENTATION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(opts) = prev {
+        unsafe {
+            msg1_void_usize(app, sel(b"setPresentationOptions:\0"), opts);
+        }
+    }
+}
+
+/// Returns a cached 1x1 transparent `NSCursor` so hiding the pointer affects only the window's
+/// `contentView` cursor rect rather than calling process-global `[NSCursor hide]`.
+unsafe fn invisible_cursor() -> ObjcId {
+    let mut slot = INVISIBLE_CURSOR.lock().unwrap_or_else(|e| e.into_inner());
+    if *slot != 0 {
+        return *slot as ObjcId;
+    }
+    unsafe {
+        let data_with_bytes: extern "C" fn(ObjcId, ObjcSel, *const u8, usize) -> ObjcId =
+            transmute(objc_msgSend as *const u8);
+        let ns_data = data_with_bytes(
+            cls(b"NSData\0"),
+            sel(b"dataWithBytes:length:\0"),
+            TRANSPARENT_1X1_PNG.as_ptr(),
+            TRANSPARENT_1X1_PNG.len(),
+        );
+        if ns_data.is_null() {
+            return ptr::null_mut();
+        }
+        let img_alloc = msg0_id(cls(b"NSImage\0"), sel(b"alloc\0"));
+        let img = msg1_id_id(img_alloc, sel(b"initWithData:\0"), ns_data);
+        if img.is_null() {
+            return ptr::null_mut();
+        }
+        let cur_alloc = msg0_id(cls(b"NSCursor\0"), sel(b"alloc\0"));
+        let init_cur: extern "C" fn(ObjcId, ObjcSel, ObjcId, CGPoint) -> ObjcId =
+            transmute(objc_msgSend as *const u8);
+        let cur = init_cur(
+            cur_alloc,
+            sel(b"initWithImage:hotSpot:\0"),
+            img,
+            CGPoint { x: 0.0, y: 0.0 },
+        );
+        msg0_void(img, sel(b"release\0"));
+        if !cur.is_null() {
+            *slot = cur as usize;
+        }
+        cur
+    }
+}
+
+/// Returns the `NSCursor` corresponding to `(visible, icon)`.
+unsafe fn cursor_for_state(visible: bool, icon: CursorIcon) -> ObjcId {
+    unsafe {
+        if !visible {
+            return invisible_cursor();
+        }
+        let cursor_cls = cls(b"NSCursor\0");
+        let s: &[u8] = match icon {
+            CursorIcon::Default => b"arrowCursor\0",
+            CursorIcon::Pointer => b"pointingHandCursor\0",
+            CursorIcon::Text => b"IBeamCursor\0",
+            CursorIcon::ResizeH => b"resizeLeftRightCursor\0",
+            CursorIcon::ResizeV => b"resizeUpDownCursor\0",
+            CursorIcon::ResizeNwSe => b"crosshairCursor\0",
+            CursorIcon::Grab => b"openHandCursor\0",
+            CursorIcon::Grabbing => b"closedHandCursor\0",
+        };
+        msg0_id(cursor_cls, sel(s))
+    }
+}
+
+extern "C" fn view_reset_cursor_rects(this: ObjcId, _cmd: ObjcSel) {
+    unsafe {
+        let _pool = AutoreleasePool::new();
+        let win = window_of(this);
+        let (visible, icon) = with_window(win, |w| (w.cursor_visible, w.cursor_icon))
+            .unwrap_or((true, CursorIcon::Default));
+        let cur = cursor_for_state(visible, icon);
+        if cur.is_null() {
+            return;
+        }
+        let bounds = msg0_cgrect(this, sel(b"bounds\0"));
+        let add_rect: extern "C" fn(ObjcId, ObjcSel, CGRect, ObjcId) =
+            transmute(objc_msgSend as *const u8);
+        add_rect(this, sel(b"addCursorRect:cursor:\0"), bounds, cur);
+    }
+}
+
 extern "C" fn view_char_index_for_point(_self: ObjcId, _cmd: ObjcSel, _pt: CGPoint) -> usize {
     0
 }
@@ -424,6 +574,12 @@ unsafe fn get_or_register_content_view_class() -> ObjcClass {
                 sel(b"characterIndexForPoint:\0"),
                 view_char_index_for_point as *const u8,
                 b"Q@:{CGPoint=dd}\0".as_ptr(),
+            );
+            let _ = class_addMethod(
+                vcls,
+                sel(b"resetCursorRects\0"),
+                view_reset_cursor_rects as *const u8,
+                b"v@:\0".as_ptr(),
             );
             objc_registerClassPair(vcls);
         }
@@ -802,6 +958,42 @@ struct CGRect {
     size: CGSize,
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct NSEdgeInsets {
+    top: f64,
+    left: f64,
+    bottom: f64,
+    right: f64,
+}
+
+/// Computes the portion of a window's screen-space `content_rect` that overlaps the display's
+/// hardware safe-area insets (AppKit coordinates: origin at bottom-left, Y increasing upward).
+fn compute_content_safe_area(
+    content_rect: CGRect,
+    screen_frame: CGRect,
+    screen_insets: NSEdgeInsets,
+) -> SafeAreaInsets {
+    let cw = content_rect.size.width.max(0.0);
+    let ch = content_rect.size.height.max(0.0);
+    let safe_left = screen_frame.origin.x + screen_insets.left.max(0.0);
+    let safe_right = screen_frame.origin.x + screen_frame.size.width - screen_insets.right.max(0.0);
+    let safe_bottom = screen_frame.origin.y + screen_insets.bottom.max(0.0);
+    let safe_top = screen_frame.origin.y + screen_frame.size.height - screen_insets.top.max(0.0);
+
+    let c_left = content_rect.origin.x;
+    let c_right = content_rect.origin.x + cw;
+    let c_bottom = content_rect.origin.y;
+    let c_top = content_rect.origin.y + ch;
+
+    SafeAreaInsets {
+        top: (c_top - safe_top).clamp(0.0, ch),
+        left: (safe_left - c_left).clamp(0.0, cw),
+        bottom: (safe_bottom - c_bottom).clamp(0.0, ch),
+        right: (c_right - safe_right).clamp(0.0, cw),
+    }
+}
+
 #[inline]
 unsafe fn cls(name: &[u8]) -> ObjcClass {
     unsafe { objc_getClass(name.as_ptr()) }
@@ -881,6 +1073,36 @@ unsafe fn msg1_void_id(obj: ObjcId, s: ObjcSel, a: ObjcId) {
     unsafe {
         let f: extern "C" fn(ObjcId, ObjcSel, ObjcId) = transmute(objc_msgSend as *const u8);
         f(obj, s, a);
+    }
+}
+
+#[inline]
+unsafe fn msg1_id_id(obj: ObjcId, s: ObjcSel, a: ObjcId) -> ObjcId {
+    unsafe {
+        let f: extern "C" fn(ObjcId, ObjcSel, ObjcId) -> ObjcId =
+            transmute(objc_msgSend as *const u8);
+        f(obj, s, a)
+    }
+}
+
+#[inline]
+unsafe fn msg1_void_usize(obj: ObjcId, s: ObjcSel, a: usize) {
+    unsafe {
+        let f: extern "C" fn(ObjcId, ObjcSel, usize) = transmute(objc_msgSend as *const u8);
+        f(obj, s, a);
+    }
+}
+
+#[inline]
+unsafe fn set_frame_display(window: ObjcId, frame: CGRect, display: bool) {
+    unsafe {
+        let f: extern "C" fn(ObjcId, ObjcSel, CGRect, u8) = transmute(objc_msgSend as *const u8);
+        f(
+            window,
+            sel(b"setFrame:display:\0"),
+            frame,
+            if display { 1 } else { 0 },
+        );
     }
 }
 
@@ -1094,6 +1316,7 @@ pub(crate) struct PlatformWindow {
     ns_view: ObjcId,
     metal_layer: ObjcId,
     delegate: ObjcId,
+    title: String,
     logical_width: u32,
     logical_height: u32,
     scale_factor: f64,
@@ -1104,7 +1327,13 @@ pub(crate) struct PlatformWindow {
     cursor_icon: CursorIcon,
     cursor_grabbed: bool,
     fullscreen: bool,
-    /// What the window itself said last; the change to full screen takes a while.
+    /// True while this window is in borderless fullscreen (as opposed to native Space fullscreen).
+    borderless_fullscreen: bool,
+    /// Saved windowed `styleMask` restored when leaving borderless fullscreen.
+    windowed_style: usize,
+    /// Saved windowed outer `frame` restored when leaving borderless fullscreen.
+    windowed_frame: CGRect,
+    /// What the window itself said last; native green-button full screen takes a while.
     was_fullscreen: bool,
     ime_allowed: bool,
     closed: bool,
@@ -1156,11 +1385,9 @@ impl PlatformWindow {
                 },
             };
 
-            let win_cls = if attrs.decorated {
-                cls(b"NSWindow\0")
-            } else {
-                get_or_register_borderless_class()
-            };
+            // Always use our `NSWindow` subclass so borderless windows (including windows switched
+            // to borderless fullscreen at runtime) remain able to become key and main windows.
+            let win_cls = get_or_register_borderless_class();
             let win_alloc = msg0_id(win_cls, sel(b"alloc\0"));
             if win_alloc.is_null() {
                 return Err(WindowError::Platform(
@@ -1280,6 +1507,9 @@ impl PlatformWindow {
                     marked: String::new(),
                     command: false,
                     cursor_area: (40.0, 40.0, 2.0, 20.0),
+                    cursor_visible: true,
+                    cursor_icon: CursorIcon::Default,
+                    borderless_fullscreen: false,
                 });
 
             if attrs.visible {
@@ -1289,12 +1519,15 @@ impl PlatformWindow {
             }
             msg0_void(app, sel(b"finishLaunching\0"));
 
+            let initial_frame = msg0_cgrect(ns_window, sel(b"frame\0"));
+
             Ok(PlatformWindow {
                 app,
                 ns_window,
                 ns_view,
                 metal_layer,
                 delegate,
+                title: attrs.title.clone(),
                 logical_width: attrs.width,
                 logical_height: attrs.height,
                 scale_factor,
@@ -1305,6 +1538,9 @@ impl PlatformWindow {
                 cursor_icon: CursorIcon::Default,
                 cursor_grabbed: false,
                 fullscreen: false,
+                borderless_fullscreen: false,
+                windowed_style: style,
+                windowed_frame: initial_frame,
                 was_fullscreen: false,
                 ime_allowed: true,
                 closed: false,
@@ -1322,6 +1558,7 @@ impl PlatformWindow {
     }
 
     pub(crate) fn set_title(&mut self, title: &str) {
+        self.title = title.to_string();
         unsafe {
             let _pool = AutoreleasePool::new();
             msg1_void_id(self.ns_window, sel(b"setTitle:\0"), ns_string(title));
@@ -1342,6 +1579,42 @@ impl PlatformWindow {
         self.scale_factor
     }
 
+    pub(crate) fn safe_area_insets(&self) -> SafeAreaInsets {
+        unsafe {
+            let _pool = AutoreleasePool::new();
+            let screen = msg0_id(self.ns_window, sel(b"screen\0"));
+            if screen.is_null() {
+                return SafeAreaInsets::ZERO;
+            }
+            let responds: extern "C" fn(ObjcId, ObjcSel, ObjcSel) -> u8 =
+                transmute(objc_msgSend as *const u8);
+            let sa_sel = sel(b"safeAreaInsets\0");
+            if responds(screen, sel(b"respondsToSelector:\0"), sa_sel) == 0 {
+                return SafeAreaInsets::ZERO;
+            }
+            let get_insets: extern "C" fn(ObjcId, ObjcSel) -> NSEdgeInsets =
+                transmute(msg_send_rect());
+            let screen_insets = get_insets(screen, sa_sel);
+            if screen_insets.top <= 0.0
+                && screen_insets.left <= 0.0
+                && screen_insets.bottom <= 0.0
+                && screen_insets.right <= 0.0
+            {
+                return SafeAreaInsets::ZERO;
+            }
+            let screen_frame = msg0_cgrect(screen, sel(b"frame\0"));
+            let win_frame = msg0_cgrect(self.ns_window, sel(b"frame\0"));
+            let content_for_frame: extern "C" fn(ObjcId, ObjcSel, CGRect) -> CGRect =
+                transmute(msg_send_rect());
+            let content_rect = content_for_frame(
+                self.ns_window,
+                sel(b"contentRectForFrameRect:\0"),
+                win_frame,
+            );
+            compute_content_safe_area(content_rect, screen_frame, screen_insets)
+        }
+    }
+
     pub(crate) fn request_redraw(&mut self) {
         self.redraw_pending = true;
     }
@@ -1355,17 +1628,8 @@ impl PlatformWindow {
             return;
         }
         self.cursor_visible = visible;
-        unsafe {
-            let _pool = AutoreleasePool::new();
-            let cursor_cls = cls(b"NSCursor\0");
-            if visible {
-                msg0_void(cursor_cls, sel(b"unhide\0"));
-                let icon = self.cursor_icon;
-                self.apply_cursor_icon(icon);
-            } else {
-                msg0_void(cursor_cls, sel(b"hide\0"));
-            }
-        }
+        let _ = with_window(self.ns_window, |w| w.cursor_visible = visible);
+        self.refresh_cursor();
     }
 
     pub(crate) fn set_cursor_icon(&mut self, icon: CursorIcon) {
@@ -1373,29 +1637,44 @@ impl PlatformWindow {
             return;
         }
         self.cursor_icon = icon;
+        let _ = with_window(self.ns_window, |w| w.cursor_icon = icon);
         if !self.cursor_visible {
             return;
         }
-        self.apply_cursor_icon(icon);
+        self.refresh_cursor();
     }
 
-    fn apply_cursor_icon(&self, icon: CursorIcon) {
+    fn refresh_cursor(&self) {
         unsafe {
             let _pool = AutoreleasePool::new();
-            let cursor_cls = cls(b"NSCursor\0");
-            let s: &[u8] = match icon {
-                CursorIcon::Default => b"arrowCursor\0",
-                CursorIcon::Pointer => b"pointingHandCursor\0",
-                CursorIcon::Text => b"IBeamCursor\0",
-                CursorIcon::ResizeH => b"resizeLeftRightCursor\0",
-                CursorIcon::ResizeV => b"resizeUpDownCursor\0",
-                CursorIcon::ResizeNwSe => b"crosshairCursor\0",
-                CursorIcon::Grab => b"openHandCursor\0",
-                CursorIcon::Grabbing => b"closedHandCursor\0",
-            };
-            let cur = msg0_id(cursor_cls, sel(s));
-            if !cur.is_null() {
-                msg0_void(cur, sel(b"set\0"));
+            msg1_void_id(
+                self.ns_window,
+                sel(b"invalidateCursorRectsForView:\0"),
+                self.ns_view,
+            );
+            // If the pointer is already inside `contentView` while this window is key, apply the
+            // active cursor immediately so there is no lag waiting for the next pointer movement.
+            if msg0_bool(self.ns_window, sel(b"isKeyWindow\0")) {
+                let pt = msg0_cgpoint(self.ns_window, sel(b"mouseLocationOutsideOfEventStream\0"));
+                let conv: extern "C" fn(ObjcId, ObjcSel, CGPoint, ObjcId) -> CGPoint =
+                    transmute(objc_msgSend as *const u8);
+                let local = conv(
+                    self.ns_view,
+                    sel(b"convertPoint:fromView:\0"),
+                    pt,
+                    ptr::null_mut(),
+                );
+                let bounds = msg0_cgrect(self.ns_view, sel(b"bounds\0"));
+                let inside = local.x >= bounds.origin.x
+                    && local.y >= bounds.origin.y
+                    && local.x <= bounds.origin.x + bounds.size.width
+                    && local.y <= bounds.origin.y + bounds.size.height;
+                if inside {
+                    let cur = cursor_for_state(self.cursor_visible, self.cursor_icon);
+                    if !cur.is_null() {
+                        msg0_void(cur, sel(b"set\0"));
+                    }
+                }
             }
         }
     }
@@ -1418,7 +1697,17 @@ impl PlatformWindow {
                 // Promote an initially hidden (Prohibited-policy) app to Regular so macOS can
                 // activate it, make the window key, and deliver keyboard events.
                 let _ = msg1_bool_isize(self.app, sel(b"setActivationPolicy:\0"), 0);
-                if !self.centered_once {
+                if self.borderless_fullscreen {
+                    acquire_borderless_presentation(self.app, self.ns_window);
+                    let mut screen = msg0_id(self.ns_window, sel(b"screen\0"));
+                    if screen.is_null() {
+                        screen = msg0_id(cls(b"NSScreen\0"), sel(b"mainScreen\0"));
+                    }
+                    if !screen.is_null() {
+                        let screen_frame = msg0_cgrect(screen, sel(b"frame\0"));
+                        set_frame_display(self.ns_window, screen_frame, true);
+                    }
+                } else if !self.centered_once {
                     self.centered_once = true;
                     msg0_void(self.ns_window, sel(b"center\0"));
                 }
@@ -1429,6 +1718,7 @@ impl PlatformWindow {
                     ptr::null_mut(),
                 );
                 msg1_void_bool(self.app, sel(b"activateIgnoringOtherApps:\0"), true);
+                self.refresh_cursor();
             } else {
                 msg1_void_id(self.ns_window, sel(b"orderOut:\0"), ptr::null_mut());
             }
@@ -1442,7 +1732,63 @@ impl PlatformWindow {
         self.fullscreen = fullscreen;
         unsafe {
             let _pool = AutoreleasePool::new();
-            msg1_void_id(self.ns_window, sel(b"toggleFullScreen:\0"), ptr::null_mut());
+            let cur_style = msg0_usize(self.ns_window, sel(b"styleMask\0"));
+            let is_native_fs = (cur_style & NS_FULL_SCREEN) != 0;
+            if fullscreen {
+                if is_native_fs {
+                    return;
+                }
+                self.windowed_style = cur_style;
+                self.windowed_frame = msg0_cgrect(self.ns_window, sel(b"frame\0"));
+
+                let mut screen = msg0_id(self.ns_window, sel(b"screen\0"));
+                if screen.is_null() {
+                    screen = msg0_id(cls(b"NSScreen\0"), sel(b"mainScreen\0"));
+                }
+                if screen.is_null() {
+                    self.fullscreen = false;
+                    return;
+                }
+                let screen_frame = msg0_cgrect(screen, sel(b"frame\0"));
+
+                // Hide Dock and Menu Bar before resizing so AppKit does not clamp the top edge
+                // below the menu bar and moving the pointer to `y = 0` never drops a titlebar.
+                acquire_borderless_presentation(self.app, self.ns_window);
+                msg1_void_usize(self.ns_window, sel(b"setStyleMask:\0"), 0);
+                set_frame_display(self.ns_window, screen_frame, true);
+                msg1_void_bool(self.ns_window, sel(b"setAcceptsMouseMovedEvents:\0"), true);
+                msg1_void_id(self.ns_window, sel(b"makeFirstResponder:\0"), self.ns_view);
+                if self.visible {
+                    msg1_void_id(
+                        self.ns_window,
+                        sel(b"makeKeyAndOrderFront:\0"),
+                        ptr::null_mut(),
+                    );
+                }
+                self.borderless_fullscreen = true;
+                self.refresh_cursor();
+            } else if is_native_fs {
+                // The user entered native macOS Space fullscreen via the green button.
+                msg1_void_id(self.ns_window, sel(b"toggleFullScreen:\0"), ptr::null_mut());
+            } else if self.borderless_fullscreen {
+                self.borderless_fullscreen = false;
+                release_borderless_presentation(self.app, self.ns_window);
+                msg1_void_usize(self.ns_window, sel(b"setStyleMask:\0"), self.windowed_style);
+                if (self.windowed_style & NS_TITLED) != 0 {
+                    msg1_void_id(self.ns_window, sel(b"setTitle:\0"), ns_string(&self.title));
+                }
+                set_frame_display(self.ns_window, self.windowed_frame, true);
+                msg1_void_bool(self.ns_window, sel(b"setAcceptsMouseMovedEvents:\0"), true);
+                msg1_void_id(self.ns_window, sel(b"makeFirstResponder:\0"), self.ns_view);
+                if self.visible {
+                    msg1_void_id(
+                        self.ns_window,
+                        sel(b"makeKeyAndOrderFront:\0"),
+                        ptr::null_mut(),
+                    );
+                }
+                self.refresh_cursor();
+            }
         }
     }
 
@@ -1483,6 +1829,10 @@ impl PlatformWindow {
             self.closed = true;
             unsafe {
                 let _pool = AutoreleasePool::new();
+                if self.borderless_fullscreen {
+                    self.borderless_fullscreen = false;
+                    release_borderless_presentation(self.app, self.ns_window);
+                }
                 msg0_void(self.ns_window, sel(b"close\0"));
             }
         }
@@ -1515,17 +1865,23 @@ impl PlatformWindow {
             }
             events.append(&mut self.take_events());
 
-            // The user may have used the green button.
-            let fullscreen = msg0_usize(self.ns_window, sel(b"styleMask\0")) & NS_FULL_SCREEN != 0;
-            if fullscreen != self.was_fullscreen {
-                self.was_fullscreen = fullscreen;
-                self.fullscreen = fullscreen;
+            // The user may have used the green button for native Space fullscreen.
+            if !self.borderless_fullscreen {
+                let fullscreen =
+                    msg0_usize(self.ns_window, sel(b"styleMask\0")) & NS_FULL_SCREEN != 0;
+                if fullscreen != self.was_fullscreen {
+                    self.was_fullscreen = fullscreen;
+                    self.fullscreen = fullscreen;
+                }
             }
 
             // Detect keyboard focus transitions.
             let is_key = msg0_bool(self.ns_window, sel(b"isKeyWindow\0"));
             if is_key != self.focused {
                 self.focused = is_key;
+                if is_key {
+                    self.refresh_cursor();
+                }
                 events.push(Event::Focused(is_key));
             }
 
@@ -1756,9 +2112,9 @@ impl Drop for PlatformWindow {
                 let _ = CGAssociateMouseAndMouseCursorPosition(1);
             }
             let _pool = AutoreleasePool::new();
-            if !self.cursor_visible {
-                let cursor_cls = cls(b"NSCursor\0");
-                msg0_void(cursor_cls, sel(b"unhide\0"));
+            if self.borderless_fullscreen {
+                self.borderless_fullscreen = false;
+                release_borderless_presentation(self.app, self.ns_window);
             }
             if !self.ns_window.is_null() {
                 msg1_void_id(self.ns_window, sel(b"setDelegate:\0"), ptr::null_mut());
@@ -1933,6 +2289,9 @@ mod tests {
                 marked: String::new(),
                 command: false,
                 cursor_area: (0.0, 0.0, 0.0, 0.0),
+                cursor_visible: true,
+                cursor_icon: CursorIcon::Default,
+                borderless_fullscreen: false,
             });
         }
         let _ = delegate_window_should_close(ptr::null_mut(), ptr::null_mut(), b);
@@ -1954,6 +2313,103 @@ mod tests {
         );
         assert_eq!(map_macos_gesture_phase(0x20, 0.0), None);
         assert_eq!(map_macos_gesture_phase(0x0, 0.0), None);
-        assert_eq!(map_macos_gesture_phase(0x0, -0.02), Some(GesturePhase::Moved));
+        assert_eq!(
+            map_macos_gesture_phase(0x0, -0.02),
+            Some(GesturePhase::Moved)
+        );
+    }
+
+    #[test]
+    fn invisible_cursor_and_borderless_tracking() {
+        unsafe {
+            let _ = NSApplicationLoad();
+            let _pool = AutoreleasePool::new();
+            let inv = cursor_for_state(false, CursorIcon::Default);
+            assert!(!inv.is_null());
+            assert_eq!(inv, cursor_for_state(false, CursorIcon::Pointer));
+            let arrow = cursor_for_state(true, CursorIcon::Default);
+            assert!(!arrow.is_null());
+            assert_ne!(inv, arrow);
+        }
+
+        let (a, b) = (0x100 as ObjcId, 0x200 as ObjcId);
+        {
+            let mut all = WINDOWS.lock().unwrap();
+            for (win, fs) in [(a, true), (b, false)] {
+                all.push(Shared {
+                    window: win as usize,
+                    events: Vec::new(),
+                    ime_allowed: true,
+                    marked: String::new(),
+                    command: false,
+                    cursor_area: (0.0, 0.0, 0.0, 0.0),
+                    cursor_visible: true,
+                    cursor_icon: CursorIcon::Default,
+                    borderless_fullscreen: fs,
+                });
+            }
+        }
+        assert!(!any_other_borderless_fullscreen(a));
+        assert!(any_other_borderless_fullscreen(b));
+        WINDOWS
+            .lock()
+            .unwrap()
+            .retain(|w| w.window != a as usize && w.window != b as usize);
+    }
+
+    #[test]
+    fn content_safe_area_overlap_calculation() {
+        let screen = CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize {
+                width: 1352.0,
+                height: 878.0,
+            },
+        };
+        let notch = NSEdgeInsets {
+            top: 29.0,
+            left: 0.0,
+            bottom: 0.0,
+            right: 0.0,
+        };
+        // Borderless fullscreen spanning the entire notched display reports top = 29.
+        assert_eq!(
+            compute_content_safe_area(screen, screen, notch),
+            SafeAreaInsets {
+                top: 29.0,
+                left: 0.0,
+                bottom: 0.0,
+                right: 0.0,
+            }
+        );
+        // Normal window below the menu bar / notch reports zero insets.
+        let windowed = CGRect {
+            origin: CGPoint { x: 200.0, y: 120.0 },
+            size: CGSize {
+                width: 800.0,
+                height: 500.0,
+            },
+        };
+        assert_eq!(
+            compute_content_safe_area(windowed, screen, notch),
+            SafeAreaInsets::ZERO
+        );
+        // Partial overlap into the notch reports the exact overlapping height.
+        let partial = CGRect {
+            origin: CGPoint { x: 0.0, y: 359.0 },
+            size: CGSize {
+                width: 800.0,
+                height: 500.0,
+            },
+        };
+        assert_eq!(
+            compute_content_safe_area(partial, screen, notch),
+            SafeAreaInsets {
+                top: 10.0,
+                left: 0.0,
+                bottom: 0.0,
+                right: 0.0,
+            }
+        );
     }
 }

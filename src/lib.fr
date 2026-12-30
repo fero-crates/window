@@ -229,6 +229,47 @@ pub struct WindowSize {
     pub scale_factor: f64,
 }
 
+/// Logical-point insets from each edge of a window's content area that may be obscured by
+/// hardware display cutouts (such as a MacBook camera notch) or system chrome.
+///
+/// Applications rendering edge-to-edge can keep scene/world rendering across the entire content
+/// area while shifting interactive HUD elements inward by these insets.
+///
+/// # Examples
+///
+/// ```fero
+/// use window::SafeAreaInsets;
+///
+/// let insets = SafeAreaInsets::ZERO;
+/// assert!(insets.is_zero());
+/// ```
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct SafeAreaInsets {
+    /// Inset from the top edge in logical points.
+    pub top: f64,
+    /// Inset from the left edge in logical points.
+    pub left: f64,
+    /// Inset from the bottom edge in logical points.
+    pub bottom: f64,
+    /// Inset from the right edge in logical points.
+    pub right: f64,
+}
+
+impl SafeAreaInsets {
+    /// Zero insets on all four edges.
+    pub const ZERO: SafeAreaInsets = SafeAreaInsets {
+        top: 0.0,
+        left: 0.0,
+        bottom: 0.0,
+        right: 0.0,
+    };
+
+    /// Returns `true` when all four insets are zero.
+    pub fn is_zero(&self) -> bool {
+        self.top <= 0.0 && self.left <= 0.0 && self.bottom <= 0.0 && self.right <= 0.0
+    }
+}
+
 /// Waits a little. In the browser this also lets the listeners run, which bring the events.
 fn wait_sleep() {
     std::thread::sleep(std::time::Duration::from_millis(4));
@@ -407,6 +448,13 @@ impl Window {
     /// Returns the current HiDPI backing scale factor (e.g. `2.0` on Retina displays).
     pub fn scale_factor(&self) -> f64 {
         self.inner.scale_factor()
+    }
+
+    /// Returns the logical-point safe-area insets from each edge of the window's content area
+    /// (for example, the top camera notch height on a MacBook display when in borderless
+    /// fullscreen).
+    pub fn safe_area_insets(&self) -> SafeAreaInsets {
+        self.inner.safe_area_insets()
     }
 
     /// Returns the platform-native [`RawWindowHandle`] for attaching a `gpu::Surface`.
