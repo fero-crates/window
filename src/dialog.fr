@@ -1,0 +1,906 @@
+//! Cross-platform native OS file open, save, and folder picker dialogs.
+
+use std::path::{Path, PathBuf};
+
+use crate::Window;
+#[cfg(target_os = "windows")]
+use crate::event::RawWindowHandle;
+
+/// File-type filter entry shown in a [`FileDialog`] dropdown (e.g., `"Videos"` with
+/// `&["mp4", "mkv"]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileFilter {
+    /// Human-readable label shown in the OS dialog dropdown.
+    pub name: String,
+    /// Allowed file extensions without leading dots (e.g., `["mp4", "mkv"]`).
+    pub extensions: Vec<String>,
+}
+
+impl FileFilter {
+    /// Creates a new [`FileFilter`] from a display `name` and extension list (leading dots are
+    /// stripped automatically).
+    pub fn new(name: &str, extensions: &[&str]) -> FileFilter {
+        FileFilter {
+            name: name.to_string(),
+            extensions: extensions
+                .iter()
+                .map(|e| e.trim().trim_start_matches('.').to_string())
+                .filter(|e| !e.is_empty())
+                .collect(),
+        }
+    }
+}
+
+/// Cross-platform native OS file open, save, and folder picker dialog.
+///
+/// - **Windows**: Dynamic `comdlg32.dll` (`GetOpenFileNameW` / `GetSaveFileNameW`) and
+///   `shell32.dll` (`SHBrowseForFolderW`).
+/// - **macOS**: Native AppleScript `choose file` / `choose file name` / `choose folder`.
+/// - **Linux**: `zenity` with `kdialog` fallback.
+/// - **Web (`js-wasm32`)**: Returns `None` cleanly.
+///
+/// # Examples
+///
+/// ```fero,no_run
+/// use window::FileDialog;
+///
+/// let path = FileDialog::new()
+///     .with_title("Open Media File")
+///     .add_filter("Video", &["mp4", "mkv", "webm"])
+///     .pick_file();
+/// ```
+#[derive(Clone, Debug, Default)]
+pub struct FileDialog {
+    title: Option<String>,
+    directory: Option<String>,
+    file_name: Option<String>,
+    filters: Vec<FileFilter>,
+    #[cfg(target_os = "windows")]
+    parent_hwnd: usize,
+}
+
+impl FileDialog {
+    /// Creates a new [`FileDialog`] with default platform settings.
+    pub fn new() -> FileDialog {
+        FileDialog::default()
+    }
+
+    /// Sets the dialog window title or prompt text.
+    pub fn with_title(mut self, title: &str) -> FileDialog {
+        self.title = Some(title.to_string());
+        self
+    }
+
+    /// Sets the initial directory opened by the dialog.
+    pub fn with_directory<P: AsRef<Path>>(mut self, dir: P) -> FileDialog {
+        self.directory = Some(dir.as_ref().to_string_lossy().into_owned());
+        self
+    }
+
+    /// Sets the initial suggested file name (primarily for [`FileDialog::save_file`]).
+    pub fn with_file_name(mut self, name: &str) -> FileDialog {
+        self.file_name = Some(name.to_string());
+        self
+    }
+
+    /// Adds a file-type filter (e.g., `add_filter("Images", &["png", "jpg"])`).
+    pub fn add_filter(mut self, name: &str, extensions: &[&str]) -> FileDialog {
+        self.filters.push(FileFilter::new(name, extensions));
+        self
+    }
+
+    /// Attaches `window` as the modal parent of this dialog where supported by the OS.
+    pub fn with_parent(mut self, window: &Window) -> FileDialog {
+        self.attach_parent(window);
+        self
+    }
+
+    #[cfg(target_os = "windows")]
+    fn attach_parent(&mut self, window: &Window) {
+        if let RawWindowHandle::Win32 { hwnd, .. } = window.raw_handle() {
+            self.parent_hwnd = hwnd as usize;
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn attach_parent(&mut self, _window: &Window) {}
+
+    /// Opens a modal file-open dialog for selecting a single existing file.
+    pub fn pick_file(&self) -> Option<PathBuf> {
+        sys_pick_file(self)
+    }
+
+    /// Opens a modal file-open dialog allowing the user to select one or more existing files.
+    pub fn pick_files(&self) -> Option<Vec<PathBuf>> {
+        sys_pick_files(self)
+    }
+
+    /// Opens a modal save-file dialog for choosing a destination file path.
+    pub fn save_file(&self) -> Option<PathBuf> {
+        sys_save_file(self)
+    }
+
+    /// Opens a modal folder-selection dialog for choosing an existing directory.
+    pub fn pick_folder(&self) -> Option<PathBuf> {
+        sys_pick_folder(self)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers (shared across platform backends and unit tests)
+// ---------------------------------------------------------------------------
+
+#[cfg(any(target_os = "windows", test))]
+fn encode_utf16_nul(s: &str) -> Vec<u16> {
+    let mut out: Vec<u16> = s.encode_utf16().collect();
+    out.push(0);
+    out
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn build_win32_filter_utf16(filters: &[FileFilter]) -> Vec<u16> {
+    let mut raw = String::new();
+    for f in filters {
+        if f.extensions.is_empty() {
+            continue;
+        }
+        let mut pattern = String::new();
+        for (i, ext) in f.extensions.iter().enumerate() {
+            if i > 0 {
+                pattern.push(';');
+            }
+            if ext == "*" {
+                pattern.push_str("*.*");
+            } else {
+                pattern.push_str("*.");
+                pattern.push_str(ext);
+            }
+        }
+        raw.push_str(&f.name);
+        raw.push('\0');
+        raw.push_str(&pattern);
+        raw.push('\0');
+    }
+    raw.push_str("All Files (*.*)\0*.*\0\0");
+    raw.encode_utf16().collect()
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_win32_single_select(buf: &[u16]) -> Option<PathBuf> {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    if end == 0 {
+        None
+    } else {
+        Some(PathBuf::from(String::from_utf16_lossy(&buf[..end])))
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_win32_multi_select(buf: &[u16]) -> Vec<PathBuf> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut start = 0usize;
+    while start < buf.len() {
+        let mut end = start;
+        while end < buf.len() && buf[end] != 0 {
+            end += 1;
+        }
+        if end == start {
+            break;
+        }
+        parts.push(String::from_utf16_lossy(&buf[start..end]));
+        start = end + 1;
+    }
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    if parts.len() == 1 {
+        return vec![PathBuf::from(&parts[0])];
+    }
+    let dir = PathBuf::from(&parts[0]);
+    parts[1..].iter().map(|name| dir.join(name)).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Windows Implementation (comdlg32.dll + shell32.dll)
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "windows")]
+mod win_sys {
+    use std::{mem::transmute, path::PathBuf, ptr, sync::OnceLock};
+
+    use super::{
+        FileDialog, build_win32_filter_utf16, encode_utf16_nul, parse_win32_multi_select,
+        parse_win32_single_select,
+    };
+
+    extern "C" {
+        fn LoadLibraryA(name: *const u8) -> *mut u8;
+        fn GetProcAddress(module: *mut u8, name: *const u8) -> *mut u8;
+    }
+
+    #[repr(C)]
+    struct OpenFileNameW {
+        l_struct_size: u32,
+        hwnd_owner: *mut u8,
+        h_instance: *mut u8,
+        lpstr_filter: *const u16,
+        lpstr_custom_filter: *mut u16,
+        n_max_cust_filter: u32,
+        n_filter_index: u32,
+        lpstr_file: *mut u16,
+        n_max_file: u32,
+        lpstr_file_title: *mut u16,
+        n_max_file_title: u32,
+        lpstr_initial_dir: *const u16,
+        lpstr_title: *const u16,
+        flags: u32,
+        n_file_offset: u16,
+        n_file_extension: u16,
+        lpstr_def_ext: *const u16,
+        l_cust_data: isize,
+        lpfn_hook: *mut u8,
+        lp_template_name: *const u16,
+        pv_reserved: *mut u8,
+        dw_reserved: u32,
+        flags_ex: u32,
+    }
+
+    #[repr(C)]
+    struct BrowseInfoW {
+        hwnd_owner: *mut u8,
+        pidl_root: *mut u8,
+        psz_display_name: *mut u16,
+        lpsz_title: *const u16,
+        ul_flags: u32,
+        lpfn: *mut u8,
+        l_param: isize,
+        i_image: i32,
+    }
+
+    const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+    const OFN_ALLOWMULTISELECT: u32 = 0x0000_0200;
+    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+    const OFN_EXPLORER: u32 = 0x0008_0000;
+    const BIF_RETURNONLYFSDIRS: u32 = 0x0000_0001;
+    const BIF_NEWDIALOGSTYLE: u32 = 0x0000_0040;
+    const COINIT_APARTMENTTHREADED: u32 = 0x0000_0002;
+
+    type FnGetFileNameW = extern "C" fn(*mut OpenFileNameW) -> i32;
+    type FnSHBrowseForFolderW = extern "C" fn(*mut BrowseInfoW) -> *mut u8;
+    type FnSHGetPathFromIDListW = extern "C" fn(*mut u8, *mut u16) -> i32;
+    type FnCoInitializeEx = extern "C" fn(*mut u8, u32) -> i32;
+    type FnCoUninitialize = extern "C" fn();
+    type FnCoTaskMemFree = extern "C" fn(*mut u8);
+
+    struct WinDialogApi {
+        get_open: Option<FnGetFileNameW>,
+        get_save: Option<FnGetFileNameW>,
+        browse_folder: Option<FnSHBrowseForFolderW>,
+        get_path_from_idlist: Option<FnSHGetPathFromIDListW>,
+        co_init: Option<FnCoInitializeEx>,
+        co_uninit: Option<FnCoUninitialize>,
+        co_free: Option<FnCoTaskMemFree>,
+    }
+
+    static WIN_DIALOG_API: OnceLock<WinDialogApi> = OnceLock::new();
+
+    fn win_api() -> &'static WinDialogApi {
+        WIN_DIALOG_API.get_or_init(|| unsafe {
+            let comdlg = LoadLibraryA(b"comdlg32.dll\0".as_ptr());
+            let get_open = if comdlg.is_null() {
+                None
+            } else {
+                let p = GetProcAddress(comdlg, b"GetOpenFileNameW\0".as_ptr());
+                if p.is_null() {
+                    None
+                } else {
+                    Some(transmute(p))
+                }
+            };
+            let get_save = if comdlg.is_null() {
+                None
+            } else {
+                let p = GetProcAddress(comdlg, b"GetSaveFileNameW\0".as_ptr());
+                if p.is_null() {
+                    None
+                } else {
+                    Some(transmute(p))
+                }
+            };
+
+            let shell = LoadLibraryA(b"shell32.dll\0".as_ptr());
+            let browse_folder = if shell.is_null() {
+                None
+            } else {
+                let p = GetProcAddress(shell, b"SHBrowseForFolderW\0".as_ptr());
+                if p.is_null() {
+                    None
+                } else {
+                    Some(transmute(p))
+                }
+            };
+            let get_path_from_idlist = if shell.is_null() {
+                None
+            } else {
+                let p = GetProcAddress(shell, b"SHGetPathFromIDListW\0".as_ptr());
+                if p.is_null() {
+                    None
+                } else {
+                    Some(transmute(p))
+                }
+            };
+
+            let ole = LoadLibraryA(b"ole32.dll\0".as_ptr());
+            let co_init = if ole.is_null() {
+                None
+            } else {
+                let p = GetProcAddress(ole, b"CoInitializeEx\0".as_ptr());
+                if p.is_null() {
+                    None
+                } else {
+                    Some(transmute(p))
+                }
+            };
+            let co_uninit = if ole.is_null() {
+                None
+            } else {
+                let p = GetProcAddress(ole, b"CoUninitialize\0".as_ptr());
+                if p.is_null() {
+                    None
+                } else {
+                    Some(transmute(p))
+                }
+            };
+            let co_free = if ole.is_null() {
+                None
+            } else {
+                let p = GetProcAddress(ole, b"CoTaskMemFree\0".as_ptr());
+                if p.is_null() {
+                    None
+                } else {
+                    Some(transmute(p))
+                }
+            };
+
+            WinDialogApi {
+                get_open,
+                get_save,
+                browse_folder,
+                get_path_from_idlist,
+                co_init,
+                co_uninit,
+                co_free,
+            }
+        })
+    }
+
+    fn run_file_dialog(dlg: &FileDialog, save: bool, multi: bool) -> Option<Vec<PathBuf>> {
+        let api = win_api();
+        let call_fn = if save { api.get_save? } else { api.get_open? };
+
+        let filter_w = build_win32_filter_utf16(&dlg.filters);
+        let title_w = dlg.title.as_deref().map(encode_utf16_nul);
+        let dir_w = dlg.directory.as_deref().map(encode_utf16_nul);
+        let def_ext_w = if save {
+            dlg.filters
+                .iter()
+                .flat_map(|f| f.extensions.iter())
+                .find(|e| e.as_str() != "*")
+                .map(|e| encode_utf16_nul(e))
+        } else {
+            None
+        };
+
+        let buf_len = if multi { 65_536usize } else { 4_096usize };
+        let mut file_buf = vec![0u16; buf_len];
+        if let Some(ref fname) = dlg.file_name {
+            let encoded: Vec<u16> = fname.encode_utf16().collect();
+            let n = encoded.len().min(buf_len - 1);
+            file_buf[..n].copy_from_slice(&encoded[..n]);
+        }
+
+        let mut flags = OFN_EXPLORER | OFN_NOCHANGEDIR;
+        if save {
+            flags |= OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+        } else {
+            flags |= OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+            if multi {
+                flags |= OFN_ALLOWMULTISELECT;
+            }
+        }
+
+        let mut ofn = OpenFileNameW {
+            l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+            hwnd_owner: dlg.parent_hwnd as *mut u8,
+            h_instance: ptr::null_mut(),
+            lpstr_filter: filter_w.as_ptr(),
+            lpstr_custom_filter: ptr::null_mut(),
+            n_max_cust_filter: 0,
+            n_filter_index: 1,
+            lpstr_file: file_buf.as_mut_ptr(),
+            n_max_file: file_buf.len() as u32,
+            lpstr_file_title: ptr::null_mut(),
+            n_max_file_title: 0,
+            lpstr_initial_dir: dir_w.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+            lpstr_title: title_w.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+            flags,
+            n_file_offset: 0,
+            n_file_extension: 0,
+            lpstr_def_ext: def_ext_w.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+            l_cust_data: 0,
+            lpfn_hook: ptr::null_mut(),
+            lp_template_name: ptr::null(),
+            pv_reserved: ptr::null_mut(),
+            dw_reserved: 0,
+            flags_ex: 0,
+        };
+
+        if call_fn(&mut ofn as *mut OpenFileNameW) == 0 {
+            return None;
+        }
+        if multi {
+            let paths = parse_win32_multi_select(&file_buf);
+            if paths.is_empty() { None } else { Some(paths) }
+        } else {
+            parse_win32_single_select(&file_buf).map(|p| vec![p])
+        }
+    }
+
+    pub(super) fn pick_file(dlg: &FileDialog) -> Option<PathBuf> {
+        run_file_dialog(dlg, false, false)?.into_iter().next()
+    }
+
+    pub(super) fn pick_files(dlg: &FileDialog) -> Option<Vec<PathBuf>> {
+        run_file_dialog(dlg, false, true)
+    }
+
+    pub(super) fn save_file(dlg: &FileDialog) -> Option<PathBuf> {
+        run_file_dialog(dlg, true, false)?.into_iter().next()
+    }
+
+    pub(super) fn pick_folder(dlg: &FileDialog) -> Option<PathBuf> {
+        let api = win_api();
+        let browse = api.browse_folder?;
+        let get_path = api.get_path_from_idlist?;
+        let co_free = api.co_free?;
+
+        // BIF_NEWDIALOGSTYLE requires COM STA initialization on the calling thread.
+        let need_uninit = api
+            .co_init
+            .is_some_and(|f| f(ptr::null_mut(), COINIT_APARTMENTTHREADED) >= 0);
+
+        let title_w = dlg.title.as_deref().map(encode_utf16_nul);
+        let mut disp = vec![0u16; 260];
+        let mut bi = BrowseInfoW {
+            hwnd_owner: dlg.parent_hwnd as *mut u8,
+            pidl_root: ptr::null_mut(),
+            psz_display_name: disp.as_mut_ptr(),
+            lpsz_title: title_w.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+            ul_flags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+            lpfn: ptr::null_mut(),
+            l_param: 0,
+            i_image: 0,
+        };
+        let pidl = browse(&mut bi as *mut BrowseInfoW);
+        let result = if pidl.is_null() {
+            None
+        } else {
+            let mut path_buf = vec![0u16; 4_096];
+            let ok = get_path(pidl, path_buf.as_mut_ptr()) != 0;
+            co_free(pidl);
+            if ok {
+                parse_win32_single_select(&path_buf)
+            } else {
+                None
+            }
+        };
+        if need_uninit {
+            if let Some(uninit) = api.co_uninit {
+                uninit();
+            }
+        }
+        result
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn sys_pick_file(dlg: &FileDialog) -> Option<PathBuf> {
+    win_sys::pick_file(dlg)
+}
+
+#[cfg(target_os = "windows")]
+fn sys_pick_files(dlg: &FileDialog) -> Option<Vec<PathBuf>> {
+    win_sys::pick_files(dlg)
+}
+
+#[cfg(target_os = "windows")]
+fn sys_save_file(dlg: &FileDialog) -> Option<PathBuf> {
+    win_sys::save_file(dlg)
+}
+
+#[cfg(target_os = "windows")]
+fn sys_pick_folder(dlg: &FileDialog) -> Option<PathBuf> {
+    win_sys::pick_folder(dlg)
+}
+
+// ---------------------------------------------------------------------------
+// macOS Implementation (osascript native NSOpenPanel / NSSavePanel)
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "macos")]
+mod mac_sys {
+    use std::{path::PathBuf, process::Command};
+
+    use super::FileDialog;
+
+    fn escape_applescript(s: &str) -> String {
+        s.replace('\\', "\\\\").replace('"', "\\\"")
+    }
+
+    fn run_osascript(script: &str) -> Option<String> {
+        let out =
+            std::task::block_on(Command::new("osascript").args(["-e", script]).output()).ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if text.is_empty() { None } else { Some(text) }
+    }
+
+    fn filter_clause(dlg: &FileDialog) -> String {
+        let mut exts = Vec::new();
+        for f in &dlg.filters {
+            for e in &f.extensions {
+                if e != "*" {
+                    exts.push(format!("\"{}\"", escape_applescript(e)));
+                }
+            }
+        }
+        if exts.is_empty() {
+            String::new()
+        } else {
+            format!(" of type {{{}}}", exts.join(", "))
+        }
+    }
+
+    pub(super) fn pick_file(dlg: &FileDialog) -> Option<PathBuf> {
+        let mut cmd = String::from("POSIX path of (choose file");
+        if let Some(ref t) = dlg.title {
+            cmd.push_str(" with prompt \"");
+            cmd.push_str(&escape_applescript(t));
+            cmd.push('"');
+        }
+        cmd.push_str(&filter_clause(dlg));
+        if let Some(ref d) = dlg.directory {
+            cmd.push_str(" default location POSIX file \"");
+            cmd.push_str(&escape_applescript(d));
+            cmd.push('"');
+        }
+        cmd.push(')');
+        run_osascript(&cmd).map(PathBuf::from)
+    }
+
+    pub(super) fn pick_files(dlg: &FileDialog) -> Option<Vec<PathBuf>> {
+        let mut choose = String::from("choose file with multiple selections allowed");
+        if let Some(ref t) = dlg.title {
+            choose.push_str(" with prompt \"");
+            choose.push_str(&escape_applescript(t));
+            choose.push('"');
+        }
+        choose.push_str(&filter_clause(dlg));
+        if let Some(ref d) = dlg.directory {
+            choose.push_str(" default location POSIX file \"");
+            choose.push_str(&escape_applescript(d));
+            choose.push('"');
+        }
+        let script = format!(
+            "set fs to ({})\nset out to \"\"\nrepeat with f in fs\nset out to out & (POSIX path of f) & linefeed\nend repeat\nreturn out",
+            choose
+        );
+        let text = run_osascript(&script)?;
+        let paths: Vec<PathBuf> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        if paths.is_empty() { None } else { Some(paths) }
+    }
+
+    pub(super) fn save_file(dlg: &FileDialog) -> Option<PathBuf> {
+        let mut cmd = String::from("POSIX path of (choose file name");
+        if let Some(ref t) = dlg.title {
+            cmd.push_str(" with prompt \"");
+            cmd.push_str(&escape_applescript(t));
+            cmd.push('"');
+        }
+        if let Some(ref n) = dlg.file_name {
+            cmd.push_str(" default name \"");
+            cmd.push_str(&escape_applescript(n));
+            cmd.push('"');
+        }
+        if let Some(ref d) = dlg.directory {
+            cmd.push_str(" default location POSIX file \"");
+            cmd.push_str(&escape_applescript(d));
+            cmd.push('"');
+        }
+        cmd.push(')');
+        run_osascript(&cmd).map(PathBuf::from)
+    }
+
+    pub(super) fn pick_folder(dlg: &FileDialog) -> Option<PathBuf> {
+        let mut cmd = String::from("POSIX path of (choose folder");
+        if let Some(ref t) = dlg.title {
+            cmd.push_str(" with prompt \"");
+            cmd.push_str(&escape_applescript(t));
+            cmd.push('"');
+        }
+        if let Some(ref d) = dlg.directory {
+            cmd.push_str(" default location POSIX file \"");
+            cmd.push_str(&escape_applescript(d));
+            cmd.push('"');
+        }
+        cmd.push(')');
+        run_osascript(&cmd).map(PathBuf::from)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn sys_pick_file(dlg: &FileDialog) -> Option<PathBuf> {
+    mac_sys::pick_file(dlg)
+}
+
+#[cfg(target_os = "macos")]
+fn sys_pick_files(dlg: &FileDialog) -> Option<Vec<PathBuf>> {
+    mac_sys::pick_files(dlg)
+}
+
+#[cfg(target_os = "macos")]
+fn sys_save_file(dlg: &FileDialog) -> Option<PathBuf> {
+    mac_sys::save_file(dlg)
+}
+
+#[cfg(target_os = "macos")]
+fn sys_pick_folder(dlg: &FileDialog) -> Option<PathBuf> {
+    mac_sys::pick_folder(dlg)
+}
+
+// ---------------------------------------------------------------------------
+// Linux Implementation (zenity with kdialog fallback)
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+mod linux_sys {
+    use std::{path::PathBuf, process::Command};
+
+    use super::FileDialog;
+
+    fn run_zenity(dlg: &FileDialog, extra: &[&str]) -> Result<Option<String>, ()> {
+        let mut args: Vec<String> = vec!["--file-selection".to_string()];
+        for &a in extra {
+            args.push(a.to_string());
+        }
+        if let Some(ref t) = dlg.title {
+            args.push(format!("--title={}", t));
+        }
+        if let Some(ref d) = dlg.directory {
+            let mut target = d.clone();
+            if let Some(ref n) = dlg.file_name {
+                if !target.ends_with('/') {
+                    target.push('/');
+                }
+                target.push_str(n);
+            } else if !target.ends_with('/') {
+                target.push('/');
+            }
+            args.push(format!("--filename={}", target));
+        } else if let Some(ref n) = dlg.file_name {
+            args.push(format!("--filename={}", n));
+        }
+        for f in &dlg.filters {
+            if f.extensions.is_empty() {
+                continue;
+            }
+            let pats: Vec<String> = f
+                .extensions
+                .iter()
+                .map(|e| {
+                    if e == "*" {
+                        "*".to_string()
+                    } else {
+                        format!("*.{}", e)
+                    }
+                })
+                .collect();
+            args.push(format!("--file-filter={} | {}", f.name, pats.join(" ")));
+        }
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out =
+            std::task::block_on(Command::new("zenity").args(&arg_refs).output()).map_err(|_| ())?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Ok(if text.is_empty() { None } else { Some(text) })
+    }
+
+    fn run_kdialog(dlg: &FileDialog, mode: &str, multi: bool) -> Option<String> {
+        let mut args: Vec<String> = vec![mode.to_string()];
+        if multi {
+            args.push("--multiple".to_string());
+            args.push("--separate-output".to_string());
+        }
+        let start = match (&dlg.directory, &dlg.file_name) {
+            (Some(d), Some(n)) => {
+                if d.ends_with('/') {
+                    format!("{}{}", d, n)
+                } else {
+                    format!("{}/{}", d, n)
+                }
+            }
+            (Some(d), None) => d.clone(),
+            (None, Some(n)) => n.clone(),
+            (None, None) => ".".to_string(),
+        };
+        args.push(start);
+        if mode != "--getexistingdirectory" && !dlg.filters.is_empty() {
+            let mut parts: Vec<String> = Vec::new();
+            for f in &dlg.filters {
+                if f.extensions.is_empty() {
+                    continue;
+                }
+                let pats: Vec<String> = f
+                    .extensions
+                    .iter()
+                    .map(|e| {
+                        if e == "*" {
+                            "*".to_string()
+                        } else {
+                            format!("*.{}", e)
+                        }
+                    })
+                    .collect();
+                parts.push(format!("{} ({})", f.name, pats.join(" ")));
+            }
+            if !parts.is_empty() {
+                args.push(parts.join("\n"));
+            }
+        }
+        if let Some(ref t) = dlg.title {
+            args.push("--title".to_string());
+            args.push(t.clone());
+        }
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = std::task::block_on(Command::new("kdialog").args(&arg_refs).output()).ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if text.is_empty() { None } else { Some(text) }
+    }
+
+    pub(super) fn pick_file(dlg: &FileDialog) -> Option<PathBuf> {
+        let text = match run_zenity(dlg, &[]) {
+            Ok(res) => res,
+            Err(()) => run_kdialog(dlg, "--getopenfilename", false),
+        }?;
+        Some(PathBuf::from(text))
+    }
+
+    pub(super) fn pick_files(dlg: &FileDialog) -> Option<Vec<PathBuf>> {
+        let text = match run_zenity(dlg, &["--multiple", "--separator=\n"]) {
+            Ok(res) => res,
+            Err(()) => run_kdialog(dlg, "--getopenfilename", true),
+        }?;
+        let paths: Vec<PathBuf> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        if paths.is_empty() { None } else { Some(paths) }
+    }
+
+    pub(super) fn save_file(dlg: &FileDialog) -> Option<PathBuf> {
+        let text = match run_zenity(dlg, &["--save", "--confirm-overwrite"]) {
+            Ok(res) => res,
+            Err(()) => run_kdialog(dlg, "--getsavefilename", false),
+        }?;
+        Some(PathBuf::from(text))
+    }
+
+    pub(super) fn pick_folder(dlg: &FileDialog) -> Option<PathBuf> {
+        let text = match run_zenity(dlg, &["--directory"]) {
+            Ok(res) => res,
+            Err(()) => run_kdialog(dlg, "--getexistingdirectory", false),
+        }?;
+        Some(PathBuf::from(text))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sys_pick_file(dlg: &FileDialog) -> Option<PathBuf> {
+    linux_sys::pick_file(dlg)
+}
+
+#[cfg(target_os = "linux")]
+fn sys_pick_files(dlg: &FileDialog) -> Option<Vec<PathBuf>> {
+    linux_sys::pick_files(dlg)
+}
+
+#[cfg(target_os = "linux")]
+fn sys_save_file(dlg: &FileDialog) -> Option<PathBuf> {
+    linux_sys::save_file(dlg)
+}
+
+#[cfg(target_os = "linux")]
+fn sys_pick_folder(dlg: &FileDialog) -> Option<PathBuf> {
+    linux_sys::pick_folder(dlg)
+}
+
+// ---------------------------------------------------------------------------
+// Fallback (Web / other targets)
+// ---------------------------------------------------------------------------
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+fn sys_pick_file(_dlg: &FileDialog) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+fn sys_pick_files(_dlg: &FileDialog) -> Option<Vec<PathBuf>> {
+    None
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+fn sys_save_file(_dlg: &FileDialog) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+fn sys_pick_folder(_dlg: &FileDialog) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        FileDialog, FileFilter, build_win32_filter_utf16, parse_win32_multi_select,
+        parse_win32_single_select,
+    };
+
+    #[test]
+    fn filter_builder_and_win32_multi_select_parsing() {
+        let dlg = FileDialog::new()
+            .with_title("Open Video")
+            .with_directory("/tmp")
+            .with_file_name("clip.mp4")
+            .add_filter("Video", &[".mp4", "mkv"]);
+        assert_eq!(dlg.title.as_deref(), Some("Open Video"));
+        assert_eq!(dlg.filters.len(), 1);
+        assert_eq!(dlg.filters[0], FileFilter::new("Video", &["mp4", "mkv"]));
+
+        let w = build_win32_filter_utf16(&dlg.filters);
+        let decoded = String::from_utf16_lossy(&w);
+        assert!(decoded.starts_with("Video\0*.mp4;*.mkv\0All Files (*.*)\0*.*\0\0"));
+
+        // Single-select must stop at the first NUL even if trailing bytes from initial file_name
+        // remain in the buffer.
+        let single_with_tail: Vec<u16> = "C:\\a.mp4\0ggested_name.mp4\0\0".encode_utf16().collect();
+        let p_single = parse_win32_single_select(&single_with_tail).unwrap();
+        assert_eq!(p_single.to_string_lossy(), "C:\\a.mp4");
+
+        let single: Vec<u16> = "C:\\videos\\a.mp4\0\0".encode_utf16().collect();
+        let p1 = parse_win32_multi_select(&single);
+        assert_eq!(p1.len(), 1);
+        assert_eq!(p1[0].to_string_lossy(), "C:\\videos\\a.mp4");
+
+        let multi: Vec<u16> = "C:\\videos\0a.mp4\0b.mkv\0\0".encode_utf16().collect();
+        let p2 = parse_win32_multi_select(&multi);
+        assert_eq!(p2.len(), 2);
+        assert!(p2[0].to_string_lossy().ends_with("a.mp4"));
+        assert!(p2[1].to_string_lossy().ends_with("b.mkv"));
+    }
+}

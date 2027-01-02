@@ -33,10 +33,12 @@
 
 use std::collections::VecDeque;
 
+mod dialog;
 mod error;
 mod event;
 mod sys;
 
+pub use dialog::{FileDialog, FileFilter};
 pub use error::{WindowError, WindowResult};
 pub use event::{
     CursorIcon, ElementState, Event, GamepadAxis, GamepadButton, GamepadEvent, GamepadId,
@@ -511,6 +513,11 @@ impl Window {
     /// Returns snapshots of all currently connected gamepads.
     pub fn gamepads(&self) -> Vec<GamepadState> {
         GamepadState::connected()
+    }
+
+    /// Creates a native OS [`FileDialog`] attached to this window as its modal parent.
+    pub fn file_dialog(&self) -> FileDialog {
+        FileDialog::new().with_parent(self)
     }
 
     /// Returns `true` if the window has been closed, or the user has asked for it and the program
